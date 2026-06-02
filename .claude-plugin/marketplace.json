@@ -1,0 +1,14 @@
+{
+  "name": "nenrin",
+  "description": "Persona-layer tooling for long-running Claude Code sessions (nenrin).",
+  "owner": {
+    "name": "edhiblemeer"
+  },
+  "plugins": [
+    {
+      "name": "nenrin",
+      "source": "./",
+      "description": "Give your AI growth rings — a persona layer for long-running Claude Code sessions that keeps judgment criteria loaded and separate from retrievable memory."
+    }
+  ]
+}

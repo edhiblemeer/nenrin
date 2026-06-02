@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "nenrin",
+  "description": "Give your AI growth rings — a persona layer for long-running Claude Code sessions that keeps judgment criteria loaded and separate from retrievable memory.",
+  "version": "0.1.0",
+  "author": {
+    "name": "edhiblemeer"
+  },
+  "homepage": "https://zenn.dev/edhiblemeer/articles/ai-persona-memory-separation",
+  "license": "MIT",
+  "keywords": ["persona", "memory", "context-rot", "long-session", "claude-code"]
+}

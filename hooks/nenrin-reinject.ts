@@ -63,9 +63,11 @@ function estimateTokens(transcriptPath: string): number {
 }
 
 function extractAnchor(cwd: string): string | null {
+  // プロジェクトローカルのみ探索する。親ディレクトリ(..)は辿らない:
+  // 親に別目的の CLAUDE.md(例: モノレポ親 / ハブ)があると、その人格を
+  // 誤って継承注入してしまう(人格の越境汚染)。人格は自分のプロジェクト内に置く。
   const candidates = [
     join(cwd, "CLAUDE.md"),
-    join(cwd, "..", "CLAUDE.md"),
     join(cwd, ".claude", "CLAUDE.md"),
   ];
   for (const path of candidates) {

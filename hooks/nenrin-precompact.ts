@@ -36,37 +36,45 @@ const TRANSCRIPT_DUMP_LAST_LINES = 40;
 function dumpTranscriptToInbox(cwd: string, transcriptPath: string): boolean {
   try {
     if (!transcriptPath || !existsSync(transcriptPath)) return false;
-    // jsonl 末尾 N 行を読む (大きい transcript でも省メモリで済ませたいが、
-    // MVP は全読み → 末尾 N 行 slice で十分。GB は無いので。)
+    // ★fix (boss verify 2026-07-27 起源): 「末尾 N 行を先に slice」だと、
+    // 圧縮を呼ぶタイミングは道具を大量に使った直後なので、
+    // 末尾 40 行が queue-operation / bridge-session / attachment / permission-mode 等の
+    // メタデータ行や text ブロック 0 の tool 呼び出し結果で埋まり、抽出 0 件になる。
+    // 「必要な時ほど 0 件」の paradox。全行走査して会話行のみ拾ってから末尾 N 件を取る。
     const raw = readFileSync(transcriptPath, "utf8");
     const lines = raw.split("\n").filter(Boolean);
-    const tail = lines.slice(-TRANSCRIPT_DUMP_LAST_LINES);
 
-    const extracts: string[] = [];
-    for (const line of tail) {
+    const allExtracts: string[] = [];
+    for (const line of lines) {
       try {
         const j = JSON.parse(line);
         const type = j.type ?? j.message?.role;
-        if (type === "user" || type === "assistant") {
-          const role = type === "user" ? "user" : "model";
-          const content = j.message?.content ?? j.content ?? "";
-          const text = typeof content === "string"
-            ? content
-            : Array.isArray(content)
-              ? content.map((c: unknown) => {
-                  if (typeof c === "string") return c;
-                  const co = c as { type?: string; text?: string };
-                  return co.type === "text" ? (co.text ?? "") : "";
-                }).join("")
-              : "";
-          const oneLine = text.replace(/\s+/g, " ").trim().slice(0, 200);
-          if (oneLine) extracts.push(`  - [${role}] ${oneLine}`);
-        }
+        if (type !== "user" && type !== "assistant") continue;
+        const role = type === "user" ? "user" : "model";
+        const content = j.message?.content ?? j.content ?? "";
+        const text = typeof content === "string"
+          ? content
+          : Array.isArray(content)
+            ? content.map((c: unknown) => {
+                if (typeof c === "string") return c;
+                const co = c as { type?: string; text?: string };
+                return co.type === "text" ? (co.text ?? "") : "";
+              }).join("")
+            : "";
+        const oneLine = text.replace(/\s+/g, " ").trim().slice(0, 200);
+        if (oneLine) allExtracts.push(`  - [${role}] ${oneLine}`);
       } catch {
         continue;
       }
     }
-    if (!extracts.length) return false;
+    const extracts = allExtracts.slice(-TRANSCRIPT_DUMP_LAST_LINES);
+
+    if (!extracts.length) {
+      // ★fix: 抽出 0 件を silent false でなく giveUp として数える。
+      // 会話行が本当に 0 なのか、jsonl 形式が変わったのかを気づけるようにする。
+      recordGiveUp("precompact: transcript dump 抽出 0 件 (会話行なし)");
+      return false;
+    }
 
     // 5000 文字 cap (超過分は切り捨てて "[…]" 付ける)
     let body = extracts.join("\n");

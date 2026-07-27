@@ -9,6 +9,16 @@ import { readFileSync, existsSync } from "node:fs";
 
 const CHARS_PER_TOKEN = 3; // 日本語 / 英語混在 + tool 出力 の粗い近似
 
+/**
+ * transcript file 全行から content 文字数を積んで CHARS_PER_TOKEN で割る。
+ *
+ * これは「transcript の累積 tokens」であって、Claude 側の現状 context window
+ * 消費とは違う。transcript は追記のみで縮まず、圧縮で discard されたぶんも
+ * 含んでいるため、絶対値としては 実測 (usage API の値) の数十〜数百倍になる。
+ *
+ * 呼び出し側は `tokens - lastCheckpointTokens` の増分で判定する前提。増分ベース
+ * で使う限り、絶対値がずれていても threshold 判定は機能する。
+ */
 export function estimateTokens(transcriptPath: string): number {
   try {
     if (!transcriptPath || !existsSync(transcriptPath)) return 0;

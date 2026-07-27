@@ -1,0 +1,111 @@
+/**
+ * nenrin v2 — hook の入出力とセッション状態
+ *
+ * v1 の nenrin-reinject.ts で確立した規律をそのまま踏襲する:
+ *   - stdin が来ない環境でも固まらない（タイムアウトで空を返す）
+ *   - 何が起きても黙って正常終了する（セッションを壊さない）
+ *
+ * ただし v2 では「黙って諦めた」ことを数える。安全弁が自分の失敗を隠すと、
+ * 効いていないことに気づけないため。
+ */
+
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
+import { STATE_PATH } from "./paths.ts";
+
+export type HookInput = {
+  session_id?: string;
+  transcript_path?: string;
+  cwd?: string;
+  trigger?: string;
+  [k: string]: unknown;
+};
+
+export type SessionState = {
+  /** v1: 最後に PERSONA ANCHOR を再注入した時点の推定トークン数 */
+  lastInjectTokens?: number;
+  /** 最後に「現在地を書け」と促した時点の推定トークン数 */
+  lastCheckpointTokens?: number;
+  /** このセッションで圧縮が起きた回数 */
+  compactCount?: number;
+};
+
+export type NenrinState = {
+  /** session_id -> 状態。v1 は数値を直接入れていたので、読み出し時に吸収する。 */
+  sessions?: Record<string, SessionState>;
+  /** hook が黙って諦めた回数。日付ごと。 */
+  giveUps?: Record<string, number>;
+  [k: string]: unknown;
+};
+
+export function readStdin(timeoutMs = 1500): Promise<string> {
+  return new Promise((resolve) => {
+    let data = "";
+    process.stdin.on("data", (c) => (data += c));
+    process.stdin.on("end", () => resolve(data));
+    setTimeout(() => resolve(data), timeoutMs);
+  });
+}
+
+export async function readHookInput(): Promise<HookInput> {
+  try {
+    return JSON.parse((await readStdin()) || "{}") as HookInput;
+  } catch {
+    return {};
+  }
+}
+
+export function loadState(): NenrinState {
+  try {
+    if (existsSync(STATE_PATH)) {
+      const raw = JSON.parse(readFileSync(STATE_PATH, "utf8"));
+      // v1 は { "<session_id>": <number> } という平たい形だった。
+      // v2 の形でなければ、そのまま sessions へ移し替えて互換を保つ。
+      if (raw && typeof raw === "object" && !("sessions" in raw)) {
+        const sessions: Record<string, SessionState> = {};
+        for (const [k, v] of Object.entries(raw)) {
+          if (typeof v === "number") sessions[k] = { lastInjectTokens: v };
+        }
+        return { sessions };
+      }
+      return raw as NenrinState;
+    }
+  } catch {}
+  return {};
+}
+
+export function saveState(state: NenrinState): boolean {
+  try {
+    writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sessionOf(state: NenrinState, sessionId: string): SessionState {
+  state.sessions ??= {};
+  state.sessions[sessionId] ??= {};
+  return state.sessions[sessionId]!;
+}
+
+/**
+ * 諦めた回数を1つ増やす。
+ *
+ * 「DB や INBOX に触れなければ黙って諦める」は安全弁として正しいが、
+ * 諦めたこと自体を黙ると、効いていないことに永久に気づけない。
+ * 記録だけ残し、夜のまとめで表に出す。ここで失敗しても何もしない。
+ */
+export function recordGiveUp(reason: string): void {
+  try {
+    const state = loadState();
+    state.giveUps ??= {};
+    const d = new Date();
+    const p = (n: number) => String(n).padStart(2, "0");
+    const key = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    state.giveUps[key] = (state.giveUps[key] ?? 0) + 1;
+    state[`lastGiveUpReason`] = reason;
+    saveState(state);
+  } catch {
+    // 記録にすら失敗したら、本当に何もできることがない
+  }
+}

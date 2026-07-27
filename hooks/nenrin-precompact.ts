@@ -18,6 +18,7 @@
 import { readHookInput, loadState, saveState, sessionOf, recordGiveUp } from "./lib/hookio.ts";
 import { appendCompactRecord } from "./lib/inbox.ts";
 import { estimateTokens } from "./lib/tokens.ts";
+import { openDB, appendEvent } from "./lib/db.ts";
 
 function stamp(): string {
   const d = new Date();
@@ -65,6 +66,26 @@ async function main() {
 
     if (!appendCompactRecord(cwd, line)) {
       recordGiveUp("precompact: INBOX へ追記できなかった");
+    }
+
+    // v3: events にも同じ境界を append。DB が無い/開けない環境では黙って
+    // v2 の md 追記だけ動く (project ローカル DB は opt-in)。
+    try {
+      const db = await openDB(cwd);
+      const rowid = appendEvent(db, {
+        session_id,
+        transcript_path: transcript_path ?? "unknown",
+        event_type: "compact_boundary",
+        content: line,
+        occurred_at: Date.now(),
+      });
+      if (rowid === null) {
+        // UNIQUE 衝突 = 既に同じ境界が入っている (二重発火 or resume)。これは正常。
+      }
+      db.close();
+    } catch (e) {
+      // DB 側の失敗は v2 の md 追記を邪魔しない。giveUp は JSON 側にだけ記録。
+      recordGiveUp("precompact: DB append 失敗 " + String((e as Error)?.message).slice(0, 80));
     }
   } catch {
     recordGiveUp("precompact: 例外");

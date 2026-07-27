@@ -90,7 +90,8 @@ Claude Code から、GitHubリポジトリをマーケットプレイスとし�
 | env | default | 意味 |
 |---|---|---|
 | `NENRIN_REINJECT_TOKENS` | `60000` | 再注入フックの発火閾値。前回注入からこのトークン数（推定）経過で PERSONA ANCHOR を再注入する。短いセッション主体なら下げる。|
-| `NENRIN_CHECKPOINT_TOKENS` | `150000` | 「いま何の途中か」を書かせる間隔。圧縮が起きる間隔より十分小さくしておく。→ [docs/CHECKPOINT.md](docs/CHECKPOINT.md) |
+| `NENRIN_CHECKPOINTS_PER_CYCLE` | `3` | 圧縮1周期あたり何回「いま何の途中か」を書かせるか。間隔は**実際の圧縮周期を観測して自動で合わせる**（1M と 200K では周期が桁で違うため、固定値にしない）。→ [docs/CHECKPOINT.md](docs/CHECKPOINT.md) |
+| `NENRIN_CHECKPOINT_TOKENS` | `250000` | 実測が貯まるまでの暫定間隔。指定すると実測より優先される。|
 
 - 閾値判定は**絶対量でなく「前回注入からの増分」**。起動直後に現在量をベースライン記録し、そこから閾値分が経過すると発火する。
 - フック（UserPromptSubmit）は**セッション起動時にロード**される。インストール直後の既存セッションに効かせるには再起動が要る（コマンドは `/reload-plugins` で即有効）。

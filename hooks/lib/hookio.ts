@@ -27,6 +27,14 @@ export type SessionState = {
   lastCheckpointTokens?: number;
   /** このセッションで圧縮が起きた回数 */
   compactCount?: number;
+  /** 直前の圧縮が起きた時点の推定トークン数 */
+  lastCompactTokens?: number;
+  /**
+   * 観測された圧縮の間隔（推定トークン）。
+   * 現在地を書かせる頻度をこれに合わせる。コンテキスト長も圧縮設定も
+   * 環境によって違うので、固定値では必ずどこかで外れる。
+   */
+  observedCompactInterval?: number;
 };
 
 export type NenrinState = {

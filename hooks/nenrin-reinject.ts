@@ -28,7 +28,27 @@ import { estimateTokens } from "./lib/tokens.ts";
 import { today } from "./lib/paths.ts";
 
 const REINJECT_TOKENS = parseInt(process.env.NENRIN_REINJECT_TOKENS ?? "60000", 10);
-const CHECKPOINT_TOKENS = parseInt(process.env.NENRIN_CHECKPOINT_TOKENS ?? "150000", 10);
+
+/** 実測が貯まるまでの暫定値。1M コンテキストを想定して置いている。 */
+const CHECKPOINT_FALLBACK = parseInt(process.env.NENRIN_CHECKPOINT_TOKENS ?? "250000", 10);
+/** 1周期あたり何回 書かせるか。3 なら最後の1回が周期の 2/3 あたりに来る。 */
+const CHECKPOINTS_PER_CYCLE = parseInt(process.env.NENRIN_CHECKPOINTS_PER_CYCLE ?? "3", 10);
+/** 促しすぎを防ぐ下限。 */
+const CHECKPOINT_FLOOR = 60000;
+
+/**
+ * 現在地を書かせる間隔を決める。
+ *
+ * 固定値にすると必ずどこかで外れる。コンテキスト長も圧縮の設定も環境ごとに違い、
+ * 同じ 1 周期でも短い日と長い日がある。そこで実際の圧縮間隔を観測し、
+ * その 1/CHECKPOINTS_PER_CYCLE を間隔にする。
+ * env で明示されていればそれを優先する（実測より人の指定を上に置く）。
+ */
+function checkpointThreshold(observedInterval?: number): number {
+  if (process.env.NENRIN_CHECKPOINT_TOKENS) return CHECKPOINT_FALLBACK;
+  if (!observedInterval || observedInterval <= 0) return CHECKPOINT_FALLBACK;
+  return Math.max(Math.round(observedInterval / CHECKPOINTS_PER_CYCLE), CHECKPOINT_FLOOR);
+}
 
 const ANCHOR_START = /PERSONA ANCHOR/i;
 const ANCHOR_END = /\/PERSONA ANCHOR/i;
@@ -60,14 +80,14 @@ function extractAnchor(cwd: string): string | null {
   return null;
 }
 
-function checkpointPrompt(): string {
+function checkpointPrompt(threshold: number): string {
   const path = `.nenrin/inbox/${today()}.md`;
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, "0");
   const hhmm = `${p(d.getHours())}:${p(d.getMinutes())}`;
 
   return (
-    `🌳 [nenrin / 約${Math.round(CHECKPOINT_TOKENS / 1000)}K tokens経過] ` +
+    `🌳 [nenrin / 約${Math.round(threshold / 1000)}K tokens経過] ` +
     `圧縮が近づいています。いま何の途中かを \`${path}\` の「## 現在地」の先頭へ追記してください` +
     `（既にある記述は消さず、上に足す。ファイルが無ければ作る）。\n\n` +
     `### ${hhmm}\n` +
@@ -103,9 +123,10 @@ async function main() {
     const out: string[] = [];
 
     // 1) 現在地の書き出し（先に促す。圧縮が近い方が急ぐため）
-    if (tokens - (s.lastCheckpointTokens ?? 0) >= CHECKPOINT_TOKENS) {
+    const cpThreshold = checkpointThreshold(s.observedCompactInterval);
+    if (tokens - (s.lastCheckpointTokens ?? 0) >= cpThreshold) {
       s.lastCheckpointTokens = tokens;
-      out.push(checkpointPrompt());
+      out.push(checkpointPrompt(cpThreshold));
     }
 
     // 2) PERSONA ANCHOR の再注入

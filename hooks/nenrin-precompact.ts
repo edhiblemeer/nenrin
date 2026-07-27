@@ -35,9 +35,25 @@ async function main() {
     const count = (s.compactCount ?? 0) + 1;
     s.compactCount = count;
 
+    const tokens = estimateTokens(transcript_path ?? "");
+
+    // 圧縮の間隔を測る。コンテキスト長も圧縮の設定も環境ごとに違うので、
+    // 「現在地を書け」と促す頻度は固定値ではなく実測に合わせる。
+    // transcript は追記のみなので、圧縮ごとの差分がその周期の会話量になる。
+    if (s.lastCompactTokens !== undefined) {
+      const interval = tokens - s.lastCompactTokens;
+      if (interval > 0) {
+        // 1周期ぶんで置き換えず、直前の観測と平均して均す
+        // (1回だけ極端に短い / 長い周期に引きずられないように)
+        s.observedCompactInterval = s.observedCompactInterval
+          ? Math.round((s.observedCompactInterval + interval) / 2)
+          : interval;
+      }
+    }
+    s.lastCompactTokens = tokens;
+
     // 圧縮をまたぐと推定トークンが落ちるので、次の閾値判定の基準を今の値に寄せる。
     // これをしないと圧縮直後に「まだ閾値に達していない」と誤判定し続ける。
-    const tokens = estimateTokens(transcript_path ?? "");
     s.lastCheckpointTokens = tokens;
     s.lastInjectTokens = tokens;
     saveState(state);

@@ -77,6 +77,91 @@ const TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: "nenrin.search",
+    description:
+      "記憶を RRF (Reciprocal Rank Fusion) で検索する。intent で軸重みを調整 (current_state=現在の事実 / history=過去含む / why_changed=supersedes 連鎖). filter で entities/topics/labels/memory_type を絞れる。0 hit 時は緩めた fallback を別 field で返す (hits と混ぜない)。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 5 },
+        intent: {
+          type: "string",
+          enum: ["current_state", "history", "why_changed"],
+          default: "current_state",
+        },
+        filter: {
+          type: "object",
+          properties: {
+            entities: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  type: { type: "string" },
+                  name: { type: "string" },
+                },
+              },
+            },
+            topics: { type: "array", items: { type: "string" } },
+            labels: { type: "array", items: { type: "string" } },
+            memory_type: { type: "string" },
+          },
+        },
+        verbose: {
+          type: "boolean",
+          default: false,
+          description: "true で score_breakdown も返す (デバッグ用)",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "nenrin.recall_by_entity",
+    description:
+      "canonical_name (と raw_name) が完全一致する memory を返す。人物や案件の履歴を一気に引く用途。0 hit 時は aliases_pending 候補を suggested_canonical に添える。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        entity_type: {
+          type: "string",
+          enum: ["person", "customer", "project", "file", "url"],
+        },
+        name: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 10 },
+      },
+      required: ["entity_type", "name"],
+    },
+  },
+  {
+    name: "nenrin.recall_by_topic",
+    description:
+      "topic で絞る (前方一致許可、大小無視)。「P/L」で「P/L 6月」も引ける。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        topic: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 10 },
+      },
+      required: ["topic"],
+    },
+  },
+  {
+    name: "nenrin.recall_by_label",
+    description:
+      "importance_labels (decision / unresolved / failure 等) or 年輪 label (root/trunk/branch/leaf) でフィルタ。category を指定すれば同名の別種は除外できる。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        label: { type: "string" },
+        category: { type: "string", enum: ["importance", "ring", "custom"] },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 10 },
+      },
+      required: ["label"],
+    },
+  },
+  {
     name: "nenrin.dream_partial_batches",
     description:
       "Dreaming の processing 待ち (status='partial') な batch 一覧。あなたが会話ターン内で classify → nenrin.dream_commit するのが next step。",
@@ -227,6 +312,385 @@ async function toolStats(cwd: string): Promise<unknown> {
         toolCalls.map((r) => [r.tool, { called: r.c, hits: r.h }]),
       ),
     };
+  } finally {
+    db.close();
+  }
+}
+
+// ---------- RRF search ----------
+
+const RRF_K = 60;
+const IMPORTANCE_RANK: Record<string, number> = {
+  critical: 1,
+  high: 2,
+  normal: 3,
+  low: 4,
+};
+
+type SearchArgs = {
+  query: string;
+  limit?: number;
+  intent?: "current_state" | "history" | "why_changed";
+  filter?: {
+    entities?: Array<{ type?: string; name: string }>;
+    topics?: string[];
+    labels?: string[];
+    memory_type?: string;
+  };
+  verbose?: boolean;
+};
+
+function intentWeights(intent: "current_state" | "history" | "why_changed"): {
+  semantic: number;
+  recency: number;
+  importance: number;
+} {
+  // MVP: 3 軸 (semantic / recency / importance)。entity/topic は filter として使う。
+  // authority 軸は v3.1 で追加。
+  switch (intent) {
+    case "current_state":
+      return { semantic: 1.0, recency: 1.5, importance: 1.0 };
+    case "history":
+      return { semantic: 1.0, recency: 0.5, importance: 1.0 };
+    case "why_changed":
+      return { semantic: 1.0, recency: 0.5, importance: 1.0 };
+    default:
+      return { semantic: 1.0, recency: 1.5, importance: 1.0 };
+  }
+}
+
+/**
+ * FTS5 の trigram 検索。query は必要に応じてエスケープ (`"..."` フレーズ検索)。
+ * 短すぎる query (< 3 chars) は trigram の性質上 hit しないため空配列を返す。
+ */
+function ftsSearch(
+  db: ReturnType<typeof openDB> extends Promise<infer T> ? T : never,
+  query: string,
+  limit: number,
+): Array<{ rowid: number; memory_uuid: string }> {
+  if (query.trim().length < 3) return [];
+  // FTS5 特殊文字を quotes で escape (シンプルに全体をフレーズ化)
+  const q = `"${query.replace(/"/g, '""')}"`;
+  try {
+    return db
+      .prepare(
+        `SELECT m.rowid, m.memory_uuid
+         FROM memories_fts f JOIN memories m ON f.rowid = m.rowid
+         WHERE memories_fts MATCH ?
+         ORDER BY bm25(memories_fts)
+         LIMIT ?`,
+      )
+      .all(q, limit) as Array<{ rowid: number; memory_uuid: string }>;
+  } catch {
+    // FTS5 syntax error 等 → 空で返して他軸に任せる
+    return [];
+  }
+}
+
+/** filter に合致する memory_uuid の集合を返す (無ければ null = 全 memory OK) */
+function applyFilter(
+  db: ReturnType<typeof openDB> extends Promise<infer T> ? T : never,
+  filter: SearchArgs["filter"] | undefined,
+  intent: "current_state" | "history" | "why_changed",
+): Set<string> | null {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+
+  if (intent === "current_state") {
+    clauses.push("m.is_superseded = 0");
+    clauses.push("(m.valid_to IS NULL OR m.valid_to > ?)");
+    params.push(Date.now());
+  }
+
+  const joins: string[] = [];
+
+  if (filter?.memory_type) {
+    clauses.push("m.memory_type = ?");
+    params.push(filter.memory_type);
+  }
+
+  if (filter?.entities?.length) {
+    joins.push("JOIN entities e ON e.memory_uuid = m.memory_uuid");
+    const ors: string[] = [];
+    for (const f of filter.entities) {
+      if (f.type && f.name) {
+        ors.push("(e.entity_type = ? AND (e.canonical_name = ? OR e.raw_name = ?))");
+        params.push(f.type, f.name, f.name);
+      } else if (f.name) {
+        ors.push("(e.canonical_name = ? OR e.raw_name = ?)");
+        params.push(f.name, f.name);
+      }
+    }
+    if (ors.length) clauses.push("(" + ors.join(" OR ") + ")");
+  }
+
+  if (filter?.topics?.length) {
+    joins.push("JOIN topics tp ON tp.memory_uuid = m.memory_uuid");
+    const ors = filter.topics.map(() => "tp.topic LIKE ?").join(" OR ");
+    clauses.push("(" + ors + ")");
+    for (const t of filter.topics) params.push(`${t}%`);
+  }
+
+  if (filter?.labels?.length) {
+    joins.push("JOIN memory_labels ml ON ml.memory_uuid = m.memory_uuid");
+    joins.push("JOIN labels lb ON lb.id = ml.label_id");
+    const ors = filter.labels.map(() => "lb.name = ?").join(" OR ");
+    clauses.push("(" + ors + ")");
+    for (const l of filter.labels) params.push(l);
+  }
+
+  const hasAny =
+    intent === "current_state" ||
+    !!filter?.memory_type ||
+    !!filter?.entities?.length ||
+    !!filter?.topics?.length ||
+    !!filter?.labels?.length;
+  if (!hasAny) return null; // 全 memory OK
+
+  const sql = `
+    SELECT DISTINCT m.memory_uuid
+    FROM memories m
+    ${joins.join(" ")}
+    WHERE ${clauses.join(" AND ")}
+  `;
+  const rows = db.prepare(sql).all(...params) as Array<{ memory_uuid: string }>;
+  return new Set(rows.map((r) => r.memory_uuid));
+}
+
+async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
+  const limit = Math.max(1, Math.min(50, args.limit ?? 5));
+  const intent = args.intent ?? "current_state";
+  const weights = intentWeights(intent);
+  const db = await openDB(cwd);
+  try {
+    // filter set (null なら全 memory 対象)
+    const allowed = applyFilter(db, args.filter, intent);
+
+    // 3 軸で各 top K を取る (K は limit の 5 倍程度)
+    const K = Math.min(200, limit * 5);
+
+    // semantic: FTS5
+    const semRows = ftsSearch(db, args.query, K);
+
+    // recency: occurred_at DESC (filter 適用済み)
+    // filter を SQL 側でも使う (allowed を IN で渡すのは重いので、
+    // 大きい project は「allowed が空なら 0 hit」で早期 return)
+    const buildRecencySql = (): { sql: string; params: unknown[] } => {
+      let sql = `SELECT rowid, memory_uuid FROM memories`;
+      const p: unknown[] = [];
+      if (intent === "current_state") {
+        sql += ` WHERE is_superseded = 0 AND (valid_to IS NULL OR valid_to > ?)`;
+        p.push(Date.now());
+      }
+      sql += ` ORDER BY occurred_at DESC LIMIT ?`;
+      p.push(K);
+      return { sql, params: p };
+    };
+    const rec = buildRecencySql();
+    const recRows = db.prepare(rec.sql).all(...rec.params) as Array<{
+      rowid: number;
+      memory_uuid: string;
+    }>;
+
+    // importance: level を rank に (critical=1 が top)
+    const impSql = `
+      SELECT rowid, memory_uuid, importance_level
+      FROM memories
+      ${intent === "current_state" ? "WHERE is_superseded = 0 AND (valid_to IS NULL OR valid_to > ?)" : ""}
+      LIMIT ?
+    `;
+    const impParams: unknown[] =
+      intent === "current_state" ? [Date.now(), K * 4] : [K * 4];
+    const impRows = (db.prepare(impSql).all(...impParams) as Array<{
+      rowid: number;
+      memory_uuid: string;
+      importance_level: string;
+    }>)
+      .sort((a, b) => (IMPORTANCE_RANK[a.importance_level] ?? 5) - (IMPORTANCE_RANK[b.importance_level] ?? 5))
+      .slice(0, K);
+
+    // rank を map に (1-indexed)
+    const rankMap = (rows: Array<{ memory_uuid: string }>) => {
+      const m = new Map<string, number>();
+      rows.forEach((r, i) => m.set(r.memory_uuid, i + 1));
+      return m;
+    };
+    const semRank = rankMap(semRows);
+    const recRank = rankMap(recRows);
+    const impRank = rankMap(impRows);
+
+    // RRF 合算
+    const candidates = new Set<string>([
+      ...semRank.keys(),
+      ...recRank.keys(),
+      ...impRank.keys(),
+    ]);
+
+    type Scored = {
+      memory_uuid: string;
+      score: number;
+      breakdown: Record<string, { rank: number | null; weight: number; contribution: number }>;
+    };
+    const scored: Scored[] = [];
+    for (const uuid of candidates) {
+      if (allowed && !allowed.has(uuid)) continue;
+      const contrib = (rank: number | undefined, weight: number) =>
+        rank ? weight / (RRF_K + rank) : 0;
+      const s = contrib(semRank.get(uuid), weights.semantic);
+      const r = contrib(recRank.get(uuid), weights.recency);
+      const i = contrib(impRank.get(uuid), weights.importance);
+      scored.push({
+        memory_uuid: uuid,
+        score: s + r + i,
+        breakdown: {
+          semantic: {
+            rank: semRank.get(uuid) ?? null,
+            weight: weights.semantic,
+            contribution: s,
+          },
+          recency: {
+            rank: recRank.get(uuid) ?? null,
+            weight: weights.recency,
+            contribution: r,
+          },
+          importance: {
+            rank: impRank.get(uuid) ?? null,
+            weight: weights.importance,
+            contribution: i,
+          },
+        },
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    const topScored = scored.slice(0, limit);
+
+    if (!topScored.length) {
+      // 0 hit fallback: filter 外で recency 順に返す
+      const fbRows = db
+        .prepare(
+          `SELECT memory_uuid, memory_type, content, importance_level, occurred_at
+           FROM memories ORDER BY occurred_at DESC LIMIT ?`,
+        )
+        .all(limit);
+      return {
+        hits: [],
+        fallback: fbRows,
+        relaxed_conditions: ["all filters removed, ordered by recency"],
+      };
+    }
+
+    // memory 本体を取ってきて結果整形
+    const getMemory = db.prepare(
+      `SELECT memory_uuid, memory_type, content, importance_level,
+              assigned_by, confidence, occurred_at, valid_from, valid_to, is_superseded
+       FROM memories WHERE memory_uuid = ?`,
+    );
+    const hits = topScored.map((s) => {
+      const mem = getMemory.get(s.memory_uuid) as Record<string, unknown> | undefined;
+      const out: Record<string, unknown> = { ...(mem ?? {}), score: s.score };
+      if (args.verbose) {
+        out.score_breakdown = {
+          components: s.breakdown,
+          total: s.score,
+        };
+      }
+      return out;
+    });
+
+    return { hits };
+  } finally {
+    db.close();
+  }
+}
+
+// ---------- recall_by_* ----------
+
+async function toolRecallByEntity(
+  cwd: string,
+  args: { entity_type: string; name: string; limit?: number },
+): Promise<unknown> {
+  const limit = Math.max(1, Math.min(100, args.limit ?? 10));
+  const db = await openDB(cwd);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT m.memory_uuid, m.memory_type, m.content, m.importance_level,
+                m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded
+         FROM memories m
+         JOIN entities e ON e.memory_uuid = m.memory_uuid
+         WHERE e.entity_type = ?
+           AND (e.canonical_name = ? OR e.raw_name = ?)
+         ORDER BY m.occurred_at DESC
+         LIMIT ?`,
+      )
+      .all(args.entity_type, args.name, args.name, limit);
+    if (!rows.length) {
+      const suggested = db
+        .prepare(
+          `SELECT candidate, confidence FROM aliases_pending
+           WHERE entity_type = ? AND raw_name = ?
+           ORDER BY confidence DESC LIMIT 5`,
+        )
+        .all(args.entity_type, args.name);
+      return { hits: [], suggested_canonical: suggested };
+    }
+    return { hits: rows };
+  } finally {
+    db.close();
+  }
+}
+
+async function toolRecallByTopic(
+  cwd: string,
+  args: { topic: string; limit?: number },
+): Promise<unknown> {
+  const limit = Math.max(1, Math.min(100, args.limit ?? 10));
+  const db = await openDB(cwd);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT m.memory_uuid, m.memory_type, m.content, m.importance_level,
+                m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded, tp.topic
+         FROM memories m
+         JOIN topics tp ON tp.memory_uuid = m.memory_uuid
+         WHERE tp.topic LIKE ? COLLATE NOCASE
+         ORDER BY m.occurred_at DESC
+         LIMIT ?`,
+      )
+      .all(`${args.topic}%`, limit);
+    return { hits: rows };
+  } finally {
+    db.close();
+  }
+}
+
+async function toolRecallByLabel(
+  cwd: string,
+  args: { label: string; category?: string; limit?: number },
+): Promise<unknown> {
+  const limit = Math.max(1, Math.min(100, args.limit ?? 10));
+  const db = await openDB(cwd);
+  try {
+    const sql = args.category
+      ? `SELECT DISTINCT m.memory_uuid, m.memory_type, m.content, m.importance_level,
+                m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded
+         FROM memories m
+         JOIN memory_labels ml ON ml.memory_uuid = m.memory_uuid
+         JOIN labels l ON l.id = ml.label_id
+         WHERE l.name = ? AND l.category = ?
+         ORDER BY m.occurred_at DESC LIMIT ?`
+      : `SELECT DISTINCT m.memory_uuid, m.memory_type, m.content, m.importance_level,
+                m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded
+         FROM memories m
+         JOIN memory_labels ml ON ml.memory_uuid = m.memory_uuid
+         JOIN labels l ON l.id = ml.label_id
+         WHERE l.name = ?
+         ORDER BY m.occurred_at DESC LIMIT ?`;
+    const stmt = db.prepare(sql);
+    const rows = args.category
+      ? stmt.all(args.label, args.category, limit)
+      : stmt.all(args.label, limit);
+    return { hits: rows };
   } finally {
     db.close();
   }
@@ -561,6 +1025,36 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
             break;
           case "nenrin.recent":
             payload = await toolRecent(cwd, args as { limit?: number; memory_type?: string });
+            hits = Array.isArray((payload as { hits?: unknown[] }).hits)
+              ? (payload as { hits: unknown[] }).hits.length
+              : 0;
+            break;
+          case "nenrin.search":
+            payload = await toolSearch(cwd, args as SearchArgs);
+            hits = Array.isArray((payload as { hits?: unknown[] }).hits)
+              ? (payload as { hits: unknown[] }).hits.length
+              : 0;
+            break;
+          case "nenrin.recall_by_entity":
+            payload = await toolRecallByEntity(
+              cwd,
+              args as { entity_type: string; name: string; limit?: number },
+            );
+            hits = Array.isArray((payload as { hits?: unknown[] }).hits)
+              ? (payload as { hits: unknown[] }).hits.length
+              : 0;
+            break;
+          case "nenrin.recall_by_topic":
+            payload = await toolRecallByTopic(cwd, args as { topic: string; limit?: number });
+            hits = Array.isArray((payload as { hits?: unknown[] }).hits)
+              ? (payload as { hits: unknown[] }).hits.length
+              : 0;
+            break;
+          case "nenrin.recall_by_label":
+            payload = await toolRecallByLabel(
+              cwd,
+              args as { label: string; category?: string; limit?: number },
+            );
             hits = Array.isArray((payload as { hits?: unknown[] }).hits)
               ? (payload as { hits: unknown[] }).hits.length
               : 0;

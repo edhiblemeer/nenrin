@@ -35,6 +35,13 @@ export type SessionState = {
    * 環境によって違うので、固定値では必ずどこかで外れる。
    */
   observedCompactInterval?: number;
+  /**
+   * v3.1 β (2026-07-27 boss 助言): transcript file を incremental read する
+   * ための「前回読み終わった byte 位置」と「そこまでに積んだ chars 生値」。
+   * 次回 estimateTokens に渡すと差分だけ読んで前回累積に足す。
+   */
+  lastReadOffset?: number;
+  lastAccumulatedChars?: number;
 };
 
 export type NenrinState = {

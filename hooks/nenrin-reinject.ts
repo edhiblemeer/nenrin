@@ -119,9 +119,15 @@ async function main() {
     const { session_id, transcript_path, cwd } = await readHookInput();
     if (!session_id || !cwd) return;
 
-    const tokens = estimateTokens(transcript_path ?? "");
     const state = loadState();
     const s = sessionOf(state, session_id);
+    const { tokens, newOffset, newAccumulatedChars } = estimateTokens(
+      transcript_path ?? "",
+      s.lastReadOffset ?? 0,
+      s.lastAccumulatedChars ?? 0,
+    );
+    s.lastReadOffset = newOffset;
+    s.lastAccumulatedChars = newAccumulatedChars;
 
     // 初回は基準だけ記録（起動直後は CLAUDE.md が既に読まれている前提）
     if (s.lastInjectTokens === undefined) {
@@ -131,6 +137,13 @@ async function main() {
       return;
     }
     s.lastCheckpointTokens ??= tokens;
+
+    // cap 切替 (v3.1 α) や transcript truncate/rotate で tokens が前回より減った
+    // ケースの guard: 前回基準が高すぎて負の差になる。振り直して次の増分から測る。
+    // 1 turn miss は許容 (害は checkpoint / inject が 1 回 skip されるだけ)。
+    // boss review 助言 (2026-07-27) の切替時 lastCheckpointTokens 振り直し反映。
+    if (tokens < (s.lastCheckpointTokens ?? 0)) s.lastCheckpointTokens = tokens;
+    if (tokens < (s.lastInjectTokens ?? 0)) s.lastInjectTokens = tokens;
 
     const out: string[] = [];
 

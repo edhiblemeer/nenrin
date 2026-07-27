@@ -115,7 +115,13 @@ async function main() {
     const count = (s.compactCount ?? 0) + 1;
     s.compactCount = count;
 
-    const tokens = estimateTokens(transcript_path ?? "");
+    const { tokens, newOffset, newAccumulatedChars } = estimateTokens(
+      transcript_path ?? "",
+      s.lastReadOffset ?? 0,
+      s.lastAccumulatedChars ?? 0,
+    );
+    s.lastReadOffset = newOffset;
+    s.lastAccumulatedChars = newAccumulatedChars;
 
     // 圧縮の間隔を測る。コンテキスト長も圧縮の設定も環境ごとに違うので、
     // 「現在地を書け」と促す頻度は固定値ではなく実測に合わせる。

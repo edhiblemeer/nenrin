@@ -168,7 +168,18 @@ export function appendEvent(
     return typeof id === "bigint" ? Number(id) : (id ?? null);
   } catch (e: unknown) {
     const msg = String((e as Error)?.message ?? e);
-    if (/UNIQUE|constraint/i.test(msg)) return null;
+    // UNIQUE 制約違反 = idempotent 前提の既存衝突。silent null return が意図通り。
+    if (/UNIQUE/i.test(msg)) return null;
+    // CHECK 制約違反 (現状 content < 65536 の length CHECK 等) = 想定外の巨大 event。
+    // ここも silent に null を返すと呼び出し側が「既存衝突」と区別できず、event が
+    // DB に載っていないことに気づけない。数だけ数えてから null を返す (throw して
+    // hook を壊さない・呼び出し側は捨てる想定)。
+    if (/CHECK constraint/i.test(msg)) {
+      try {
+        incrementGiveUp(db, `event too large (${args.event_type}): ${msg.slice(0, 100)}`);
+      } catch { /* 記録にすら失敗したら仕方ない */ }
+      return null;
+    }
     throw e;
   }
 }

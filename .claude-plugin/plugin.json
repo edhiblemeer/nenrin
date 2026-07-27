@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "nenrin",
-  "description": "Give your AI growth rings — a persona layer for long-running Claude Code sessions that keeps judgment criteria loaded and separate from retrievable memory.",
+  "description": "Give your AI growth rings — a persona + memory layer for long-running Claude Code sessions. Judgment criteria stay loaded like tree rings; facts live in a project-local SQLite that a nightly Dreaming organizes.",
   "version": "0.1.0",
   "author": {
     "name": "edhiblemeer"

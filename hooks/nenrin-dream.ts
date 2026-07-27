@@ -1,0 +1,174 @@
+#!/usr/bin/env bun
+/**
+ * nenrin v3 — Dreaming hook (SessionStart で発火)
+ *
+ * 「1 日 = 1 batch = 1 LLM call」設計の入り口。この turn では 2 段のうち 1 段目
+ * (INBOX md → events への取り込み) だけを実装する。LLM 呼び出しによる
+ * memories 生成は次段で追加。
+ *
+ * SessionStart hook で発火する意図:
+ *   - 外部 cron は使わない (月額プラン内で動かすため session 内から起動)
+ *   - 「動いていない」は「今日 Claude Code を起動していない」と等価にする
+ *
+ * MVP スコープ (この commit):
+ *   1. 過去 N 日 (既定 7) の INBOX md を列挙
+ *   2. 各日について、dreaming_batches に該当行が無ければ:
+ *      a. INBOX md 全文を 1 event (event_type='inbox_snapshot') として events に append
+ *      b. dreaming_batches に status='partial' で 1 行 INSERT (LLM 未処理)
+ *   3. 既に status='partial' or 'done' があれば skip (idempotent)
+ *
+ * 次段:
+ *   - status='partial' の batch を検出し、LLM (Claude Code の内部呼び出し) で
+ *     memories を生成 → INSERT → status='done'
+ *
+ * Safety:
+ *   - openDB 失敗時は黙って exit (v2 の hook 挙動を壊さない)
+ *   - Dreaming の flock は adversarial C10 対応。UNIQUE (batch_date, ...) で
+ *     並列 INSERT を防いでいるので、追加 flock は Phase 5 (LLM 呼び出し時) に足す
+ */
+
+import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { readHookInput } from "./lib/hookio.ts";
+import { inboxDir } from "./lib/paths.ts";
+import {
+  openDB,
+  appendEvent,
+  CLASSIFIER_VERSION,
+  PROJECTION_VERSION,
+  MODEL_ID_DEFAULT,
+  contentHash,
+} from "./lib/db.ts";
+
+const LOOKBACK_DAYS = parseInt(process.env.NENRIN_DREAM_LOOKBACK ?? "7", 10);
+const DATE_RE = /^(\d{4}-\d{2}-\d{2})\.md$/;
+
+type Batch = { id: number; status: string };
+
+async function main() {
+  try {
+    const { cwd } = await readHookInput();
+    if (!cwd) return;
+
+    const dir = inboxDir(cwd);
+    if (!existsSync(dir)) return;
+
+    // INBOX ファイル一覧を新しい順
+    const files: Array<{ date: string; path: string; mtime: number }> = [];
+    for (const f of readdirSync(dir)) {
+      const m = f.match(DATE_RE);
+      if (!m) continue;
+      const p = join(dir, f);
+      try {
+        const st = statSync(p);
+        files.push({ date: m[1]!, path: p, mtime: st.mtimeMs });
+      } catch {
+        continue;
+      }
+    }
+    files.sort((a, b) => b.date.localeCompare(a.date));
+    const targets = files.slice(0, LOOKBACK_DAYS);
+    if (!targets.length) return;
+
+    let db;
+    try {
+      db = await openDB(cwd);
+    } catch {
+      // DB が開けないなら黙って exit。v2 側の hook は動く。
+      return;
+    }
+
+    try {
+      const promptHash = contentHash(
+        `nenrin-dream-mvp:${CLASSIFIER_VERSION}:${PROJECTION_VERSION}`,
+      );
+
+      const existsBatch = db.prepare(
+        `SELECT id, status FROM dreaming_batches
+         WHERE batch_date = ? AND classifier_version = ? AND projection_version = ?
+         LIMIT 1`,
+      );
+      const insertBatch = db.prepare(
+        `INSERT INTO dreaming_batches
+           (batch_date, started_at, ended_at, events_processed, memories_generated,
+            classifier_version, projection_version, model_id, prompt_hash,
+            input_tokens, output_tokens, status, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      let ingested = 0;
+      for (const t of targets) {
+        const prev = existsBatch.get(
+          t.date,
+          CLASSIFIER_VERSION,
+          PROJECTION_VERSION,
+        ) as Batch | undefined;
+        if (prev) continue; // 既に (partial or done) → skip
+
+        // INBOX md を丸ごと 1 event (inbox_snapshot) として append
+        let content = "";
+        try {
+          content = readFileSync(t.path, "utf8");
+        } catch {
+          continue;
+        }
+        // 空ファイルは skip
+        if (!content.trim()) continue;
+
+        // 巨大な INBOX (65KB 超) は先頭だけ切って残りは truncation 印を末尾に
+        const HARD_CAP = 60000;
+        let truncated = false;
+        if (content.length > HARD_CAP) {
+          content = content.slice(0, HARD_CAP) + "\n\n[truncated by nenrin-dream]";
+          truncated = true;
+        }
+
+        const now = Date.now();
+        const evId = appendEvent(db, {
+          transcript_path: t.path, // 出所ファイルを transcript_path 代わりに使う
+          event_type: "inbox_snapshot",
+          content,
+          occurred_at: t.mtime,
+          source_path: t.path,
+          source_line: 0, // 丸ごと 1 event なので line は 0
+        });
+
+        // events が UNIQUE で衝突 (同じ日のファイル内容が既に append 済み) なら
+        // dreaming_batches も入れずに次へ
+        if (evId === null) continue;
+
+        insertBatch.run(
+          t.date,
+          now, // started_at
+          null, // ended_at (LLM 呼び出し完了時に埋める)
+          1, // events_processed = inbox_snapshot 1 件
+          0, // memories_generated = 0 (LLM 未実行)
+          CLASSIFIER_VERSION,
+          PROJECTION_VERSION,
+          MODEL_ID_DEFAULT,
+          promptHash,
+          null,
+          null,
+          "partial", // LLM 呼び出しはまだ
+          truncated ? "truncated by nenrin-dream" : null,
+        );
+        ingested += 1;
+      }
+
+      // Ingest 件数を stdout に。SessionStart hook の stdout は context に注入されるので、
+      // モデルに「今 dream ingest しました」を伝える一言だけ。何もしていない時は黙る。
+      if (ingested > 0) {
+        process.stdout.write(
+          `🌳 [nenrin dream] ${ingested} 日分の INBOX を events に取り込みました ` +
+            `(LLM 分類は次段の実装で).`,
+        );
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+    // 何が起きても黙って正常終了する (v1/v2 の規律)
+  }
+}
+
+main();

@@ -132,6 +132,13 @@ async function main() {
     }
     s.lastCheckpointTokens ??= tokens;
 
+    // cap 切替 (v3.1 α) や transcript truncate/rotate で tokens が前回より減った
+    // ケースの guard: 前回基準が高すぎて負の差になる。振り直して次の増分から測る。
+    // 1 turn miss は許容 (害は checkpoint / inject が 1 回 skip されるだけ)。
+    // boss review 助言 (2026-07-27) の切替時 lastCheckpointTokens 振り直し反映。
+    if (tokens < (s.lastCheckpointTokens ?? 0)) s.lastCheckpointTokens = tokens;
+    if (tokens < (s.lastInjectTokens ?? 0)) s.lastInjectTokens = tokens;
+
     const out: string[] = [];
 
     // 1) 現在地の書き出し（先に促す。圧縮が近い方が急ぐため）

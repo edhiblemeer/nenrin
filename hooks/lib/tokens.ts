@@ -10,6 +10,14 @@ import { readFileSync, existsSync } from "node:fs";
 const CHARS_PER_TOKEN = 3; // 日本語 / 英語混在 + tool 出力 の粗い近似
 
 /**
+ * tool_use の巨大 引数 (Bash の script 全文・Read の巨大 file 内容など) を丸ごと
+ * 積むと、絶対値が跳ね上がって threshold 判定の意味が薄れる。part.content は
+ * 1 部分あたり 5000 chars で cap する。増分ベース判定なので絶対値精度は要らない。
+ * boss review (2026-07-27) の副産物 α 対応。
+ */
+const PART_CONTENT_MAX = 5000;
+
+/**
  * transcript file 全行から content 文字数を積んで CHARS_PER_TOKEN で割る。
  *
  * これは「transcript の累積 tokens」であって、Claude 側の現状 context window
@@ -34,7 +42,10 @@ export function estimateTokens(transcriptPath: string): number {
           for (const part of content) {
             if (typeof part === "string") chars += part.length;
             else if (part?.text) chars += String(part.text).length;
-            else if (part?.content) chars += JSON.stringify(part.content).length;
+            else if (part?.content) {
+              const s = JSON.stringify(part.content);
+              chars += Math.min(s.length, PART_CONTENT_MAX);
+            }
           }
         }
       } catch {

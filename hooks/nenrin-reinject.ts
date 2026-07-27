@@ -119,9 +119,15 @@ async function main() {
     const { session_id, transcript_path, cwd } = await readHookInput();
     if (!session_id || !cwd) return;
 
-    const tokens = estimateTokens(transcript_path ?? "");
     const state = loadState();
     const s = sessionOf(state, session_id);
+    const { tokens, newOffset, newAccumulatedChars } = estimateTokens(
+      transcript_path ?? "",
+      s.lastReadOffset ?? 0,
+      s.lastAccumulatedChars ?? 0,
+    );
+    s.lastReadOffset = newOffset;
+    s.lastAccumulatedChars = newAccumulatedChars;
 
     // 初回は基準だけ記録（起動直後は CLAUDE.md が既に読まれている前提）
     if (s.lastInjectTokens === undefined) {

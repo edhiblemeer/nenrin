@@ -21,6 +21,20 @@ v3 は残りの一枚 — **事実そのものが失われていく** を解く�
 
 ---
 
+## この doc の前提
+
+- 実行環境は Claude Code の **月額プラン内** を想定する。API 従量課金は
+  しない設計にする (Dreaming も hook から呼び出す)。 rate limit 内で
+  収まるように 1 サイクルの LLM call 回数を絞る。
+- **DB は project ローカル** (`.nenrin/nenrin.db`)。v1 で確立した
+  「親ディレクトリを辿らない」規律を DB 層にも継承する。
+  秘書 / boss / meer / boost / okaeri 等の別人格 / 別役割セッションが
+  同じ物理マシンで走っていても、記憶は混ざらない。
+- 分類の 1 サイクルは **1 日 = 1 LLM call が基本**。events を 1 件ずつ
+  分類する設計は取らない (数年分の rebuild が現実的にならないため)。
+
+---
+
 ## なぜ file ではなく DB か
 
 v2 の INBOX は 1 日 1 ファイルの markdown。書きやすさ・読みやすさが取り柄。
@@ -49,49 +63,70 @@ OSS プラグインとして配布するには **依存ゼロ / 1 ファイル /
 SQLite + FTS5 で GB 単位までは実用速度。
 ベクトル検索が要れば `sqlite-vss` を後段で追加。
 
-書き込みは hook (自動) から。同時書き込みは WAL + 短いトランザクションで捌く
-(書き手が同時に多くならない設計 — 1 プロセス 1 hook)。
-
 ---
 
-## 3 層のアーキテクチャ (Event Sourcing)
+## 3 層のアーキテクチャ (Event Sourcing + 日次 Dreaming)
 
 ```
-[hooks]          [SQLite: events]        [Projection]         [MCP tools]
+[hooks]           [SQLite: events]        [Projection]         [MCP tools]
 ────────         ─────────────────       ──────────           ──────────
 書く              残す (immutable)         組み直す               読む
-(自動)                                      (Dreaming)
+(自動 / 即時)                              (1日 batch)
 
 PreCompact  ─┐
-UserPrompt  ─┼──▶  events (append-only) ──▶ memories  ──────▶  search
-Dreaming    ─┘     evidence                labels               recall_by_*
-                                           memory_labels        recent
-                                           entities             stats
-                                           topics
-                                           edges (将来)
-                                           ────────────
-                                           tool_calls
-                                           dreamings
+UserPrompt  ─┼──▶  events (append-only)          ┌─▶ memories  ──▶ search
+Stop        ─┘     evidence                      │   labels          recall_by_*
+                          │                       │   memory_labels   recent
+                          ▼                       │   entities        stats
+                    inbox_snapshot ──▶  Dreaming ─┤   topics
+                    (1日1回 md 生成)   (1日 batch) │
+                                                  └─▶ inbox_projection
+                                                      (人が読む用の md 出力)
 ```
 
-**Event が生 data。Memory は Projection**。
+**Event が生 data。Memory も INBOX も Projection**。
 
 - `events` は append-only, immutable。書き足すだけで消さない
-- `memories` は Dreaming が events を再解釈して作り直す (**何度でも作り直せる**)
-- `supersedes` / `valid_to` は Event の順序から復元できるので、
-  projection 側にだけ持てば済む (events の schema は素直に保てる)
-- **過去のある時点の memory state を再構築できる** (「先週の時点で何を知っていた?」に答えられる)
-- 分類の付け直し・スキーマ変更に強い (Dreaming を回し直せば新しい projection ができる)
+- **INBOX の md は Projection**。events から Dreaming が生成する
+  (人が読める形として。SQL 側 が primary)
+- `memories` は Dreaming が events を再解釈して作り直す
+  (何度でも作り直せる)
+- **過去のある時点の memory state を再構築できる**
+  (「先週の時点で何を知っていた?」に答えられる)
+- 分類スキーマの後の変更に強い (Dreaming を回し直せば新しい projection)
 
 書き込みの流れ:
 
 - **書くのは hooks** → events に append (壊せない生 data)
-- **組み直すのは Dreaming** → events を読んで memories を作り直す
-- **読むのは MCP tools** → memories を動的スコアで返す
+- **組み直すのは Dreaming** → events を **1 日 batch でまとめて** LLM に渡し、
+  複数の memory を JSON 配列で返させて INSERT
+- **読むのは MCP tools** → memories を RRF スコアで返す
 - **証拠 (Evidence) は events と一緒に残す** → 後で「なぜそう判断した?」に辿れる
 
 **events は消さない。memories は捨てて作り直す**。
 これが Event Sourcing の骨。
+
+### Dreaming の processing 単位 = 1 日
+
+**event 1 件 = 1 LLM call の設計は取らない**。数年分の rebuild が
+現実的にならず、月額プランの rate limit にも収まらない。
+
+代わりに:
+
+```
+1 日の events (数百〜数千件) を 1 つの prompt にまとめて LLM に渡す
+      ↓
+LLM が「以下の memory JSON 配列」を返す (数十件〜数百件)
+      ↓
+Dreaming が transaction 1 発で SQL に INSERT
+```
+
+1 サイクル = 1 LLM call が原則。1 日の events が大きすぎる時だけ
+chunk 分け (半日単位 等)。これで:
+
+- 1 日 = 1 call、年 = ~365 call、月額プラン内で余裕
+- rebuild = 過去日数分 call = 数年ぶんでも数千 call = 数時間で完走
+- rate limit は 1 日 1 call ペースなら 100 台のプロジェクトを並列で回しても問題ない
 
 ---
 
@@ -142,12 +177,16 @@ Dreaming    ─┘     evidence                labels               recall_by_*
    **importance_labels とは軸が違うので併存する**。
    importance_labels = 「なぜ重要か」/ 年輪 label = 「保存領域のどこか」。
 
-5. **有効期間**
+   **昇格 (candidate → trunk) は Dreaming が自動でやらない**。
+   candidate 候補提示のみ、trunk 化は `/nenrin-ring` の人手承認。
+   夜間に人格が勝手に更新されると、翌朝ふるまいが変わる事故になる。
+
+5. **有効期間 (時間軸)**
    - `valid_from` / `valid_to` — 期間
    - `supersedes` — 「これがこの記憶を上書きした」を明示
 
    > 例: 「毎朝6:00配信」→ 「毎日指定時刻」 の
-   > 新記憶が `supersedes = 旧記憶の id`
+   > 新記憶が `supersedes = 旧記憶の memory_uuid`
 
 6. **由来** — 誰が何と言ったか
    - `assigned_by` — `user_explicit` / `model_inferred` / `rule_engine` / `dreaming` / `human_review`
@@ -169,7 +208,7 @@ Dreaming    ─┘     evidence                labels               recall_by_*
   "importance_labels": ["project_state", "decision", "correction", "permanent"],
   "entities": [{"type": "project", "canonical": "okaeri"}],
   "topics": ["配信時刻"],
-  "supersedes": 4213,
+  "supersedes": "3f7c...",
   "assigned_by": "user_explicit",
   "confidence": 1.0
 }
@@ -189,6 +228,28 @@ Dreaming    ─┘     evidence                labels               recall_by_*
 
 ---
 
+## Memory の同一性 = 決定論的 hash
+
+**memory の id を rebuild で保つには、id を保存するのでなく計算する**。
+
+```
+memory_uuid = hash(
+    source_batch_id       -- どの日の Dreaming batch から派生したか
+  + within_batch_seq      -- その batch 内で何番目の memory か
+  + classifier_version    -- 分類 prompt のバージョン
+  + projection_version    -- 出力スキーマのバージョン
+)
+```
+
+- 同じ (batch, seq, classifier, projection) の組は **常に同じ uuid**
+- 既に生成済みの memory は **キャッシュ hit で LLM 呼ばない**
+- `classifier_version` bump 時のみ再 classify
+- `projection_version` だけ bump (新列追加) は default 値で埋めて uuid 更新
+
+**edges や supersedes の FK は memory_uuid を使う** → rebuild で orphan にならない。
+
+---
+
 ## スキーマ
 
 ### Event 層 (生 data・append-only)
@@ -197,164 +258,199 @@ Dreaming    ─┘     evidence                labels               recall_by_*
 -- 起きた出来事の生記録。Dreaming が読み直せるように残す。
 -- ここに入るのは「入力」であって、解釈済みの記憶ではない。
 CREATE TABLE events (
-  id           INTEGER PRIMARY KEY,
-  session_id   TEXT NOT NULL,
-  cwd          TEXT NOT NULL,
-  event_type   TEXT NOT NULL,          -- 'user_utterance'|'model_utterance'|
-                                       -- 'compact_boundary'|'inbox_snapshot'|
-                                       -- 'tool_call'|'file_write'|...
-  content      TEXT NOT NULL,          -- 生テキスト or JSON
-  occurred_at  INTEGER NOT NULL,
-  dream_seq    INTEGER NOT NULL,       -- 発生時点で「まだ処理していない」= 現在の seq
-  created_at   INTEGER NOT NULL
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,   -- 再利用しない
+  session_id    TEXT,                                -- resume/compact で変わり得る
+  transcript_path TEXT NOT NULL,                     -- session をまたぐ安定 key
+  event_type    TEXT NOT NULL CHECK (event_type IN (
+                  'user_utterance','model_utterance',
+                  'compact_boundary','inbox_snapshot',
+                  'tool_call','file_write','session_start'
+                )),
+  content       TEXT NOT NULL CHECK (length(content) < 65536),
+  content_hash  TEXT NOT NULL,                       -- idempotency 用 (sha256:...)
+  occurred_at   INTEGER NOT NULL,                    -- Unix ms
+  created_at    INTEGER NOT NULL,
+  source_path   TEXT,                                -- 出所ファイル
+  source_line   INTEGER,
+  UNIQUE (transcript_path, source_path, source_line, content_hash)
 );
 
-CREATE INDEX idx_ev_seq    ON events(dream_seq);
-CREATE INDEX idx_ev_type   ON events(event_type);
-CREATE INDEX idx_ev_cwd    ON events(cwd, dream_seq);
+CREATE INDEX idx_ev_occurred ON events(occurred_at);
+CREATE INDEX idx_ev_type     ON events(event_type);
+
+-- append-only を DB 側で強制する
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+  BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+  BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
 
 -- Event の証拠 (Evidence)。1 event に複数の証拠が付くことがある。
 -- 「その話、誰から聞いた?」 に答えられるようにする。
 CREATE TABLE evidence (
-  id             INTEGER PRIMARY KEY,
-  event_id       INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-  evidence_type  TEXT NOT NULL,        -- 'message_id'|'tool_result'|'github_commit'|
-                                       -- 'calendar_event'|'mail_id'|'image_path'|'url'
-  reference      TEXT NOT NULL,        -- id / URL / path
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id       INTEGER NOT NULL REFERENCES events(id) ON DELETE RESTRICT,
+  evidence_type  TEXT NOT NULL CHECK (evidence_type IN (
+                   'message_id','tool_result','github_commit',
+                   'calendar_event','mail_id','image_path','url'
+                 )),
+  reference      TEXT NOT NULL,
   captured_at    INTEGER NOT NULL
 );
 
 CREATE INDEX idx_evid_event ON evidence(event_id);
-CREATE INDEX idx_evid_type  ON evidence(evidence_type);
+
+CREATE TRIGGER evidence_no_delete BEFORE DELETE ON evidence
+  WHEN old.event_id IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'evidence is append-only'); END;
+
+-- Dreaming が処理した batch の記録。
+-- ここに 1 行入るごとに 1 日分の projection が固定される。
+CREATE TABLE dreaming_batches (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_date           TEXT NOT NULL,                -- 'YYYY-MM-DD'
+  started_at           INTEGER NOT NULL,
+  ended_at             INTEGER,
+  events_processed     INTEGER,
+  memories_generated   INTEGER,
+  classifier_version   TEXT NOT NULL,
+  projection_version   TEXT NOT NULL,
+  model_id             TEXT NOT NULL,
+  prompt_hash          TEXT NOT NULL,
+  input_tokens         INTEGER,
+  output_tokens        INTEGER,
+  status               TEXT NOT NULL CHECK (status IN (
+                         'running','done','failed','partial'
+                       )),
+  notes                TEXT,
+  UNIQUE (batch_date, classifier_version, projection_version)
+);
+
+CREATE INDEX idx_batch_date ON dreaming_batches(batch_date DESC);
 ```
 
 ### Projection 層 (Dreaming が作り直す)
 
 ```sql
 CREATE TABLE memories (
-  id                INTEGER PRIMARY KEY,
-  session_id        TEXT NOT NULL,
-  cwd               TEXT NOT NULL,
-  memory_type       TEXT NOT NULL,       -- 'fact'|'episode'|'decision'|'rule'
-  content           TEXT NOT NULL,       -- 原文 or 要約
-  importance_level  TEXT NOT NULL,       -- 'critical'|'high'|'normal'|'low'
-  confidence        REAL DEFAULT 1.0,
-  assigned_by       TEXT NOT NULL,       -- 'user_explicit'|'model_inferred'|'dreaming'|...
+  memory_uuid       TEXT PRIMARY KEY,          -- 決定論的 hash
+  batch_id          INTEGER NOT NULL REFERENCES dreaming_batches(id),
+  within_batch_seq  INTEGER NOT NULL,
+  classifier_version TEXT NOT NULL,
+  projection_version TEXT NOT NULL,
 
-  occurred_at       INTEGER NOT NULL,    -- Unix 秒 (人が読む用)
-  dream_seq         INTEGER NOT NULL,    -- Dreaming 回数 (内部時間)
+  memory_type       TEXT NOT NULL CHECK (memory_type IN (
+                      'fact','episode','decision','rule'
+                    )),
+  content           TEXT NOT NULL,
+  importance_level  TEXT NOT NULL CHECK (importance_level IN (
+                      'critical','high','normal','low'
+                    )),
+  confidence        REAL NOT NULL DEFAULT 1.0 CHECK (confidence BETWEEN 0 AND 1),
+  assigned_by       TEXT NOT NULL CHECK (assigned_by IN (
+                      'user_explicit','model_inferred','rule_engine',
+                      'dreaming','human_review'
+                    )),
+  locked            INTEGER NOT NULL DEFAULT 0, -- 1 = Dreaming が上書き禁止
+
+  occurred_at       INTEGER NOT NULL,
   valid_from        INTEGER,
   valid_to          INTEGER,
-  supersedes        INTEGER REFERENCES memories(id),
+  is_superseded     INTEGER NOT NULL DEFAULT 0, -- H17 materialize
+  supersedes        TEXT REFERENCES memories(memory_uuid),
 
-  source_path       TEXT,
-  source_event_id   INTEGER REFERENCES events(id),  -- どの event から派生した projection か
+  -- Dreaming が「なぜこの分類にしたか」を残す (デバッグ性)
+  reasoning_trace   TEXT,                       -- JSON
+
+  source_event_id   INTEGER REFERENCES events(id),
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL
 );
 
-CREATE INDEX idx_mem_dream_seq   ON memories(dream_seq);
-CREATE INDEX idx_mem_source_ev   ON memories(source_event_id);
-CREATE INDEX idx_mem_cwd         ON memories(cwd, dream_seq);
-CREATE INDEX idx_mem_supersedes  ON memories(supersedes);
-CREATE INDEX idx_mem_valid       ON memories(valid_to);
+CREATE INDEX idx_mem_batch       ON memories(batch_id);
+CREATE INDEX idx_mem_type        ON memories(memory_type);
 CREATE INDEX idx_mem_level       ON memories(importance_level);
+CREATE INDEX idx_mem_valid       ON memories(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX idx_mem_active      ON memories(is_superseded, valid_to);
+CREATE INDEX idx_mem_supersedes  ON memories(supersedes);
+CREATE INDEX idx_mem_occurred    ON memories(occurred_at);
 
--- 全文検索 (日本語のために trigram)
+-- 全文検索 (日本語のため trigram)
 CREATE VIRTUAL TABLE memories_fts USING fts5(
-  content, content='memories', content_rowid='id',
+  content, content='memories', content_rowid='rowid',
   tokenize='trigram'
 );
 
+-- FTS5 external content mode は sync trigger を自分で書く必要がある
+CREATE TRIGGER memories_fts_ai AFTER INSERT ON memories BEGIN
+  INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+CREATE TRIGGER memories_fts_ad AFTER DELETE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, content)
+    VALUES('delete', old.rowid, old.content);
+END;
+CREATE TRIGGER memories_fts_au AFTER UPDATE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, content)
+    VALUES('delete', old.rowid, old.content);
+  INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+
 ----------------------------------------------------------------------
 -- ラベルの多対多
--- (JSON 配列にしない。後の検索・集計で必要になるため分離する)
 ----------------------------------------------------------------------
 
 CREATE TABLE labels (
   id           INTEGER PRIMARY KEY,
   name         TEXT NOT NULL UNIQUE,
-  category     TEXT NOT NULL,   -- 'importance' | 'ring' | 'topic' | 'custom'
+  category     TEXT NOT NULL CHECK (category IN (
+                 'importance','ring','custom'
+               )),
   description  TEXT
 );
 
 CREATE TABLE memory_labels (
-  memory_id    INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  memory_uuid  TEXT NOT NULL REFERENCES memories(memory_uuid) ON DELETE CASCADE,
   label_id     INTEGER NOT NULL REFERENCES labels(id),
-  weight       REAL DEFAULT 1.0,        -- そのラベルがどれだけ強く効くか
+  weight       REAL DEFAULT 1.0,
   assigned_by  TEXT NOT NULL,
-  reason       TEXT,                    -- なぜこのラベルを付けたか
+  reason       TEXT,
   created_at   INTEGER NOT NULL,
-  PRIMARY KEY (memory_id, label_id)
+  PRIMARY KEY (memory_uuid, label_id)
 );
 
 CREATE INDEX idx_ml_label ON memory_labels(label_id);
 
 ----------------------------------------------------------------------
 -- 対象 (誰・何の話か)
--- Dreaming の「名寄せ」の結果を canonical_name に置く
 ----------------------------------------------------------------------
 
 CREATE TABLE entities (
-  memory_id       INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  entity_type     TEXT NOT NULL,       -- 'person'|'customer'|'project'|'file'|'url'
-  raw_name        TEXT NOT NULL,       -- 本文中の表記 (「藍」「Ai さん」)
-  canonical_name  TEXT NOT NULL,       -- 寄せ先 (「藍さん」)
+  memory_uuid     TEXT NOT NULL REFERENCES memories(memory_uuid) ON DELETE CASCADE,
+  entity_type     TEXT NOT NULL CHECK (entity_type IN (
+                    'person','customer','project','file','url'
+                  )),
+  raw_name        TEXT NOT NULL,             -- 本文中の表記
+  canonical_name  TEXT NOT NULL,             -- 寄せ先
   assigned_by     TEXT NOT NULL,
   created_at      INTEGER NOT NULL,
-  PRIMARY KEY (memory_id, entity_type, canonical_name)
+  PRIMARY KEY (memory_uuid, entity_type, canonical_name)
 );
 
 CREATE INDEX idx_ent_canonical ON entities(entity_type, canonical_name);
+CREATE INDEX idx_ent_raw       ON entities(entity_type, raw_name);
 
 ----------------------------------------------------------------------
 -- トピック (自由タグ)
 ----------------------------------------------------------------------
 
 CREATE TABLE topics (
-  memory_id    INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  topic        TEXT NOT NULL,          -- 'LINE broadcast' / 'P/L 6月' 等
+  memory_uuid  TEXT NOT NULL REFERENCES memories(memory_uuid) ON DELETE CASCADE,
+  topic        TEXT NOT NULL,
   assigned_by  TEXT NOT NULL,
   created_at   INTEGER NOT NULL,
-  PRIMARY KEY (memory_id, topic)
+  PRIMARY KEY (memory_uuid, topic)
 );
 
-CREATE INDEX idx_topic ON topics(topic);
-
-----------------------------------------------------------------------
--- Dreaming の記録
-----------------------------------------------------------------------
-
-CREATE TABLE dreamings (
-  seq         INTEGER PRIMARY KEY,
-  started_at  INTEGER NOT NULL,
-  ended_at    INTEGER,
-  ingested    INTEGER,          -- 取り込んだ memories 数
-  classified  INTEGER,          -- 分類し直した数
-  merged      INTEGER,          -- 名寄せで統合した数
-  promoted    INTEGER,          -- 昇格
-  archived    INTEGER,          -- 剪定 (削除ではない)
-  notes       TEXT
-);
-
-----------------------------------------------------------------------
--- Memory Graph (edges) — 将来拡張の余地。今は書き込むだけ、読みは v3.1+
--- 「Okaeri → LINE → 通知 → 朝配信 → 指定時刻」のような関係チェーンを辿るため。
--- SQLite の WITH RECURSIVE で辿れる。後段で Kuzu 等に export も可能。
-----------------------------------------------------------------------
-
-CREATE TABLE edges (
-  id             INTEGER PRIMARY KEY,
-  from_memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  to_memory_id   INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  relation_type  TEXT NOT NULL,        -- 'supersedes'|'caused_by'|'refers_to'|'part_of'|'contradicts'
-  weight         REAL DEFAULT 1.0,
-  assigned_by    TEXT NOT NULL,
-  created_at     INTEGER NOT NULL
-);
-
-CREATE INDEX idx_edges_from  ON edges(from_memory_id, relation_type);
-CREATE INDEX idx_edges_to    ON edges(to_memory_id, relation_type);
+CREATE INDEX idx_topic ON topics(topic COLLATE NOCASE);
 
 ----------------------------------------------------------------------
 -- 名寄せの保留
@@ -363,132 +459,191 @@ CREATE INDEX idx_edges_to    ON edges(to_memory_id, relation_type);
 CREATE TABLE aliases_pending (
   entity_type   TEXT NOT NULL,
   raw_name      TEXT NOT NULL,
-  candidate     TEXT NOT NULL,          -- 寄せ先候補
+  candidate     TEXT NOT NULL,
   confidence    REAL NOT NULL,
   first_seen    INTEGER NOT NULL,
   PRIMARY KEY (entity_type, raw_name, candidate)
 );
 
 ----------------------------------------------------------------------
+-- state (v2 の nenrin-state.json を吸収)
+-- 素朴 read-modify-write の lost update を避けるため DB 側に置く
+----------------------------------------------------------------------
+
+CREATE TABLE kv_state (
+  key         TEXT PRIMARY KEY,
+  value       TEXT NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
+----------------------------------------------------------------------
 -- MCP tool の呼び出し記録
--- (呼ばれない tool は次のバージョンで消す判断のため)
 ----------------------------------------------------------------------
 
 CREATE TABLE tool_calls (
   called_at   INTEGER NOT NULL,
   tool        TEXT NOT NULL,
   query       TEXT,
-  hits        INTEGER NOT NULL,         -- 0 も残す
+  hits        INTEGER NOT NULL,
   session_id  TEXT
 );
 ```
 
-### 内部時間は Dreaming 回数
-
-`occurred_at` は人が読む用に置くだけ。**時間的な並びは `dream_seq` を使う**。
-壁時計は環境で桁でぶれる (1 週間まったく動かない環境と、1 日 20 時間走る環境)。
-Dreaming は cron で確実に走らせるので、そこを時間の単位にする。
+**edges (Memory Graph) は v3.1+**。今は schema から外す。
+入れておくと rebuild で毎回 orphan 化する純負債になるため。
+v3.1 で入れる時は `from_uuid` / `to_uuid` で memory_uuid 参照する形にする。
 
 ---
 
-## Retrieval Score (動的スコアリング)
+## Retrieval Score = RRF (Reciprocal Rank Fusion)
 
-**呼び出し順位は保存時に決めない**。問い合わせのたびに計算する。
-「今この場面でどれだけ呼び出しやすいか」は、質問と一緒に決まるから。
+**加算式は取らない**。理由は adversarial review の C12 で確認済み:
+`bm25()` は負値 (-30〜-3)、`importance_level` は 1-4、`log(occurred_at)` は
+数千日で ~3.5 と桁が違い、正規化せずに足すと **FTS の rank が単独で
+全順位を決めてしまい、重みを弄っても意味が無い**。
 
-同じ記憶でも、
-
-- 「現在の Okaeri の仕様は?」 → `project_state`, `decision`, `correction` を強評価
-- 「なぜ変更した?」 → 過去の `decision` と `supersedes` された旧記憶も呼び出す
-- 「藍さんの件」 → `entities.person=藍さん` を強評価
-
-呼び出し方が変わる。
+代わりに RRF (Google 検索と同じ方式) を採る。**各軸で独立に順位を出し、
+順位だけを統合する**。
 
 ```
-Retrieval Score =
-    意味的関連度        (FTS5 の rank、後段でベクトル追加可)
-  + ラベル適合度        (質問文脈から推定した importance_labels との一致)
-  + 案件一致             (entities.type='project' の canonical 一致)
-  + 人物一致             (entities.type='person' の canonical 一致)
-  + 新しさ               (dream_seq が新しいほど高い、log scale)
-  + 明示重要度           (importance_level を数値化: critical=4/high=3/normal=2/low=1)
-  + 未解決性             (labels に 'unresolved' があれば加点)
-  + 明示由来ボーナス     (assigned_by='user_explicit' に加点)
-  + 証拠強度             (evidence の種類で重みづけ:
-                          github_commit / calendar_event > mail_id > tool_result > model_inferred)
-  - 失効ペナルティ       (valid_to を過ぎている / supersedes 対象になっている場合に減点)
-  - 低信頼ペナルティ     (confidence が低い場合に減点)
+各軸で top N を取り、それぞれ順位を返す:
+  R_semantic   = FTS5 の rank 順位
+  R_entity     = entity 一致件数の順位
+  R_topic      = topic 一致件数の順位
+  R_recency    = occurred_at 新しさ順位
+  R_importance = importance_level の順位
+  R_authority  = source_authority (下記) の順位
+
+RRF スコア:
+  score(m) = Σ_axis  w_axis / (k + R_axis(m))
+
+  k = 60 (Google 論文の既定)
+  w_axis = intent ごとの重み table (下記)
 ```
 
-各項の重みは MCP tool の `search` が既定値を持ち、
-呼び出し側 (モデル) が `weights` パラメータで一時的に上書きできる。
+### source_authority に統合
 
-### なぜ検索時に動的か
+adversarial review の H19 で指摘された「user_explicit が bonus + no_penalty +
+evidence + importance で 3-4 重加点」を防ぐため、
+**assigned_by / confidence / evidence を単一 `source_authority (0.0-1.0)` に統合**
+してから使う。
 
-DB 側に単一スコアを固定保存すると:
-- 質問が変わっても同じ順位で返す (「なぜ?」 で失効記憶が出ない)
-- 新しい記憶が入るたびに全件再スコアリングが要る
-- 「あの人物の件」で引きたいときに人物軸で並べ替えられない
+```
+source_authority(m) =
+    assigned_by_weight[m.assigned_by]      -- user_explicit=1.0, dreaming=0.5, ...
+  × m.confidence
+  × evidence_bonus[max(m.evidence_types)]   -- github_commit>calendar>mail>tool>none
+```
 
-動的計算にすれば、質問の性格 (現在/過去/人物/案件) を Score 計算に混ぜられる。
+### intent ごとの重み table
+
+MCP tool の `search(intent=...)` で切り替える。
+
+| axis | current_state | history | why_changed |
+|---|---|---|---|
+| semantic   | 1.0 | 1.0 | 1.0 |
+| entity     | 1.0 | 1.0 | 1.0 |
+| topic      | 1.0 | 1.0 | 1.0 |
+| recency    | 1.5 | 0.5 | 0.5 |
+| importance | 1.0 | 1.0 | 1.0 |
+| authority  | 1.0 | 1.0 | 1.0 |
+
+- **current_state (default)**: 現在の事実を返す。`valid_to` を過ぎたものは除外。
+  supersedes 対象になっている memory も除外。
+- **history**: 過去の事実も返す。除外なし。
+- **why_changed**: `supersedes` の連鎖を辿って旧記憶も一緒に返す。
+
+### score_breakdown
+
+MCP tool が `verbose=true` で返す形式。モデルが「なぜこれが top か」
+を自分で読める形にする。
+
+```json
+{
+  "score": 0.0234,
+  "score_breakdown": {
+    "components": {
+      "semantic":   { "rank": 2, "weight": 1.0, "contribution": 0.0161 },
+      "entity":     { "rank": 1, "weight": 1.0, "contribution": 0.0164 },
+      "topic":      { "rank": 5, "weight": 1.0, "contribution": 0.0154 },
+      "recency":    { "rank": 12, "weight": 1.5, "contribution": 0.0208 },
+      "importance": { "rank": 3, "weight": 1.0, "contribution": 0.0159 },
+      "authority":  { "rank": 1, "weight": 1.0, "contribution": 0.0164 }
+    },
+    "total": 0.0234,
+    "notes": ["valid_to filtered (intent=current_state)"]
+  }
+}
+```
 
 ---
 
 ## Dreaming (夜の処理)
 
 **v3 の本体はここ**。DB は入れ物にすぎない。
-断片を意味の塊に組み直し、SQL 上に **カテゴリと分類** をつけていくのが仕事。
+1 日分の events を意味の塊に組み直し、SQL 上に カテゴリと分類 をつけていくのが仕事。
 
 脳が睡眠中にやっていることに近い。日中に触れたものは
 そのままでは断片で、寝ている間に束ねられて翌日に取り出せる形になる。
 
-### 入力ソース (2 つだけ)
+### 入力ソース
 
-hook が既に書いてくれているものを使う。新規保存の path は増やさない。
+hook が既に events に append してくれているものを使う。
 
-| 出所 | 中身 | 頻度 |
+| 出所 | event_type | 頻度 |
 |---|---|---|
-| `.nenrin/inbox/YYYY-MM-DD.md` | 現在地・ログ (モデルが自分の言葉で残した記録) | 1 日分 |
-| `memories` の `memory_type='compact_boundary'` 行 | PreCompact 時の境界メモ | 圧縮ごと |
-
-INBOX の md は Dreaming の前段で `memories` に取り込む。
-以後は SQL 経由で扱う。md 本体は残す (人が読める形は消さない)。
+| モデル発話・ユーザー発話 | `user_utterance` / `model_utterance` | 会話ごと |
+| PreCompact 境界 | `compact_boundary` | 圧縮ごと |
+| INBOX snapshot | `inbox_snapshot` | UserPromptSubmit で checkpoint 発火時 |
+| SessionStart 復元 | `session_start` | セッション起動時 |
 
 ### いつ走らせるか
 
-外部 cron。**セッション内から動かさない**。
+**Dreaming は Claude Code の hook 経由で回す**。外部 cron や独立プロセスは
+使わない (月額プランで動かすには session 内から起動する必要があるため)。
 
 ```
-既定:  毎日 03:00 (端末が起きているとき)
-      + マシン起動時 (前回から 20 時間以上空いたら)
+既定: SessionStart hook で日付が変わっていたら前日分を Dreaming
+     (前回 Dreaming の batch_date と比較)
+     手動: /nenrin-dream で当日分を任意タイミングで
 ```
 
-**cron を止めれば Dreaming は走らない**。それだけ。
-「動いていない」は環境の状態であって、hook が判断すべきことではない。
+これで自動 cron の失敗・二重起動・端末電源オフの累積を全部避けられる。
+「動いていない」は「今日 Claude Code を起動していない」と等しくなる。
 
-### 中で何をするか (7 段)
+### 中で何をするか (1 サイクル)
 
 ```
-1. Event 取り込み   INBOX と PreCompact の記録を events に append
-                    (INBOX の 1 エントリ = 1 event、evidence にファイルpath を残す)
-2. Projection 再構築 前回 Dreaming 以降の events を読み、memories に落とし直す
-3. 分類            memory_type / importance_level / importance_labels を付ける
-4. 対象抽出         entities (人物・案件・顧客) を抜き出す
-5. 名寄せ           「藍」「Ai さん」→ canonical `藍さん` に寄せる
-6. 関係付け         supersedes / caused_by / refers_to を edges に書く
-                    昇格 (何度も参照される candidate → trunk)
-                    失効 (新しい記憶が supersedes する旧記憶に valid_to)
-7. 剪定             importance=low + valid_to 過ぎ を archived に
-                    (削除ではなく順位を下げる)
+1. 未処理 batch 判定  dreaming_batches の最新 batch_date を見て、
+                      それ以降で events が積まれている日付を列挙
+2. batch ロック取得    dreaming_batches に status='running' を INSERT
+                      (二重起動 guard、UNIQUE(batch_date,...) で衝突検出)
+3. events 取得         対象日の events を occurred_at 昇順で読む
+4. 1 LLM call         events 全部を 1 prompt に入れ、以下を JSON 配列で返させる:
+                        - memory_type / importance_level / importance_labels
+                        - entities (raw_name + canonical_name 候補)
+                        - topics
+                        - supersedes 候補 (過去 memory の uuid)
+                        - reasoning_trace (なぜこの分類にしたか)
+5. memory_uuid 計算   hash(batch_id + within_batch_seq +
+                            classifier_version + projection_version)
+6. INSERT              transaction 1 発で memories / memory_labels /
+                      entities / topics に投入
+7. 名寄せ              raw_name → canonical_name の候補が既存 canonical と
+                      合わない時は aliases_pending に積む
+8. supersedes 反映     LLM の supersedes 候補を検証 (同一 entity + 同一 topic
+                      + 時期重複 が必要条件)、通れば旧 memory の
+                      valid_to = 今、is_superseded = 1 を UPDATE
+9. batch 完了記録      dreaming_batches に events_processed / memories_generated /
+                      input_tokens / output_tokens / status='done'
 ```
 
-分類は Claude に本文 (event の content) を渡して JSON で返させる。
-返ってきた JSON の shape を `assigned_by='dreaming'` として保存する。
+**分類は Claude に events content をまとめて渡して 1 回で JSON 配列返しさせる**。
+LLM は JSON mode で呼び、schema violation は 3 回まで retry。
+それでも壊れた event は `classify_status='failed'` を events (別テーブル
+`event_classify_status`) に記録して skip。次 Dreaming で再試行。
 
-**分類スキーマが後で変わっても、events は生きているので、
-Dreaming を回し直せば新しい projection ができる**。これが Event Sourcing の効き所。
-
-### 「きれいに分類する」の中身
+### 名寄せ
 
 Dreaming が毎回チェックする 2 つ:
 
@@ -503,7 +658,13 @@ Dreaming が毎回チェックする 2 つ:
      - `importance_labels: [correction, unresolved]`
    - 1 記憶 複数タグを許す。片方だけで引いても両方から辿れる
 
-**削除はしない、ラベルを変える / valid_to を打つ / archived を追加するだけ**。
+### rebuild
+
+`classifier_version` を bump した時のみ、過去 batch を再 Dreaming する。
+`projection_version` だけ bump (新列追加) なら、既存 memory は default 値で
+埋めて `projection_version` UPDATE、LLM は呼ばない。
+
+**削除はしない、valid_to を打つ / archived を追加するだけ**。
 消したものは返せない。剪定は返却順位を下げる操作にする。
 
 ---
@@ -517,44 +678,46 @@ nenrin.search:
   args:
     query: string
     limit?: int (default 5)
-    cwd?: string
-    weights?: object       # Retrieval Score 各項の一時上書き
-    intent?: string        # 'current_state'|'history'|'why_changed'
-  returns: [{ id, dream_seq, memory_type, content, importance_level,
-              labels: {...}, entities: [...], topics: [...],
-              valid_from, valid_to, supersedes,
-              score, score_breakdown }]
-  behavior: |
-    Retrieval Score で並べ替え。intent があれば各項の既定重みを調整する
-    (例: intent='current_state' なら失効ペナルティを重く、
-      intent='why_changed' なら supersedes 元も含めて返す)。
-    hits=0 なら「見つからなかった + 条件を緩めた結果」を返す。
+    intent?: 'current_state' | 'history' | 'why_changed'   # default 'current_state'
+    filter?:
+      entities?: [{ type, name }]
+      labels?:   [{ name, category }]
+      topics?:   [string]
+      memory_type?: string
+    weights?: object       # RRF 軸ごとの重み一時上書き ([0, 10] clamp)
+    verbose?: bool         # default false; true で score_breakdown を返す
+  returns: {
+    hits: [{ memory_uuid, memory_type, content, importance_level,
+             labels: {...}, entities: [...], topics: [...],
+             valid_from, valid_to, is_superseded,
+             score, score_breakdown? }],
+    fallback?: [...],                          # 0 件時のみ、hits と分離
+    relaxed_conditions?: ["synonym: X→Y", ...] # fallback で緩めた条件
+  }
 
 nenrin.recall_by_entity:
-  args: { entity_type: string, name: string, limit?: int (default 10) }
+  args: { entity_type, name, limit?: int (default 10) }
   behavior: |
-    canonical_name で完全一致。人物や案件の履歴を一気に引く。
+    canonical_name + raw_name の両方に match (H13)。
+    0 hit 時は aliases_pending 候補を suggested_canonical に添える。
 
 nenrin.recall_by_topic:
-  args: { topic: string, limit?: int (default 10) }
-  behavior: |
-    トピックで絞る。前方一致も許す (「P/L」で「P/L 6月」も引ける)。
+  args: { topic, limit?: int (default 10) }
+  behavior: 前方一致許可 (「P/L」で「P/L 6月」も引ける)。
 
 nenrin.recall_by_label:
-  args: { label: string, category?: string, limit?: int (default 10) }
-  behavior: |
-    importance_labels (decision / unresolved / failure 等) or
-    年輪 label (root / trunk / branch / leaf) でフィルタ。
+  args: { label, category?: 'importance'|'ring'|'custom', limit?: int }
+  behavior: importance_labels / 年輪 label でフィルタ。
 
 nenrin.recent:
-  args: { limit?: int (default 10), cwd?: string, memory_type?: string }
-  behavior: dream_seq 降順で最新 N 件
+  args: { limit?: int (default 10), memory_type?: string }
+  behavior: occurred_at 降順で最新 N 件。
 
 nenrin.stats:
   args: {}
   returns: {
     total_memories, by_level: {...}, by_ring_label: {...},
-    dreamings_run, last_dreaming_at,
+    dreaming_batches_run, last_dreaming_at,
     hook_give_ups, aliases_pending_count, tool_call_counts
   }
 ```
@@ -564,16 +727,8 @@ nenrin.stats:
 hook で「書け」と止めない。書かせたい範囲を hook が正しく判断できないため。
 
 代わりに **search が「見つからなかった → 条件を緩めた結果」も一緒に返す**。
-0 件で空を返すと、モデルは「無い」と結論して次に進んでしまう。
-「近いものならこれ」を添えれば、判断のもう一段が働く。
-
-```
-query="6月給料 double count"
-→ hits=0
-  fallback (cwd 制約を外し、synonym で再検索):
-    [ #142  6月 P/L 赤字 -¥398,060  (dream_seq=8)
-      #144  給料手当 4名 削除判定    (dream_seq=8) ]
-```
+ただし **hits と fallback を別 field で返す** (H10)。
+モデルが fallback を「事実」として誤引用しないため。
 
 ### 呼ばれない tool は消す
 
@@ -582,57 +737,95 @@ query="6月給料 double count"
 
 ---
 
-## v2 の INBOX との関係
+## Hook
 
-**INBOX は残す**。移し替えない。
+### 発火と責務
 
-- 人が開いて読める形が別レイヤーとして要る (人が確認したい時)
-- markdown は git diff にも乗る。DB の中身は git で追えない
-- Dreaming の入力ソースの 1 つとして INBOX を読む
+| Event | 誰が | やること |
+|---|---|---|
+| `UserPromptSubmit` | モデル | 一定トークンごとに現在地を INBOX (md) に書く (v2 継承) |
+| `PreCompact` | 機械 | 境界を events に append (`event_type='compact_boundary'`) |
+| `SessionStart` | 機械 | 現在地の md を復元 + 前日分の Dreaming を回す |
+| `Stop` | 機械 | (追加検討) turn 完了時に events snapshot |
 
-```
-hooks が INBOX と memories の両方に書く
-      ↓
-Dreaming が memories を整理する
-      ↓
-MCP tools が memories を返す
+**Claude Code に `PostCompact` hook は無い**ため、圧縮直後の復元は
+`SessionStart(matcher='compact')` で行う。CHECKPOINT.md の該当箇所も
+これに合わせて訂正する。
 
-INBOX は残る (人が読む用 + 冗長化)
-```
+### hook は events に何を書くか
 
-役割が違うので二重で正しい。
-人が読むためのものと、機械が引くためのものを兼用させると、
-どちらの要件も中途半端になる。
+- **hook は events を書く** (GPT 提案採用)
+- INBOX の md は **hook が書き、Dreaming も再生成する両建て**
+  - hook 側の md 書きは「その瞬間にモデルが自分の言葉で残す」ためのもの (v2 の checkpoint)
+  - Dreaming 側の md 生成は「1 日分の projection として整える」もの
+  - 素朴には別ファイル (`inbox/YYYY-MM-DD.md` vs `inbox/YYYY-MM-DD.dream.md`) にする
+
+### 冪等性
+
+hook が書き込む前に content_hash を計算し、events の UNIQUE 制約
+`(transcript_path, source_path, source_line, content_hash)` で
+重複 append を DB 側で弾く。cron の二重起動・Dreaming 中断再開でも
+events が水増しされない。
 
 ---
 
-## 安全弁 (v1 / v2 から踏襲)
+## 安全弁 (v1 / v2 から踏襲 + v3 で強化)
 
-- DB ファイル `~/.claude/nenrin.db` が壊れていたら **その場で作り直す**。
-  中身は復旧しない (再生成できるのは新しい記憶だけ)。
-  hook は黙って正常終了する。
-- 書き込み例外は `giveUps` を 1 増やして黙る。
-- MCP tool が呼ばれて DB が無ければ、空 + `stats.db_missing=true` を返す。
-- Dreaming が走っている間、hook は WAL で並列に書き込める。
-  Dreaming が長時間ロックを取る操作 (`VACUUM` 等) をするときは
-  `PRAGMA busy_timeout` で待つ。
+### 破損検出は SQLITE_CORRUPT のみ
 
-**assigned_by の由来分離** も安全弁の 1 種として効く。
-`user_explicit` は勝手に上書きしない。
-`model_inferred` は次の user 発話で否定されたら
-`supersedes` で無効化される。
+v3 で最も危ない失敗モードは、「DB が壊れていたら作り直す」safeguard が
+Dreaming の長 tx や別 hook の `SQLITE_BUSY` を「壊れた」と誤判定し、
+**DB を unlink → 全記憶消失** することだった (adversarial C8)。
+
+- 再作成は **SQLITE_CORRUPT のみ** に限定する
+- それ以外 (`SQLITE_BUSY`, timeout, permission) は `giveUp++` で戻る
+- 再作成する時も **unlink せず** `nenrin.db.broken-YYYY-MM-DD-HHMM` にリネーム
+- 破損時にファイル名で残しておけば、後で SQLite recovery tool で救える
+
+### WAL checkpoint 戦略
+
+- Dreaming の transaction は **1 batch = 短い tx に分割**
+  (batch commit ごとに `PRAGMA wal_checkpoint(PASSIVE)`)
+- Dreaming 開始前に `wal_checkpoint(TRUNCATE)` 強制
+- hook の timeout は 5 秒。5 秒で書けなければ `giveUp` として INBOX 側の
+  md には残す (H2 = Event Sourcing の看板が実質嘘にならないように)
+
+### state は SQLite に統合
+
+v2 の `~/.claude/nenrin-state.json` の read-modify-write lost update を避けるため、
+state は `kv_state` テーブルに移す。同一 tx で giveUp カウントも加算。
+
+### Dreaming 二重起動 guard
+
+- `dreaming_batches` の `UNIQUE (batch_date, classifier_version, projection_version)`
+  で INSERT 衝突 = 二重起動検出
+- 加えて OS-level lockfile (`.nenrin/dreaming.lock`) を flock で取る
+- 既に走っていたら即 exit
+
+### giveUps
+
+黙って諦めた回数を数えるのは v2 から踏襲。v3 では `kv_state` に置く。
+`nenrin.stats.hook_give_ups` で観測できる。
 
 ---
 
 ## OSS 配布上のこと
 
-- SQLite ファイル `~/.claude/nenrin.db` は **利用者ごとにローカル**。
-  記憶は端末を越えない (プライバシー / 混線防止)。
+- SQLite ファイル `.nenrin/nenrin.db` は **project ローカル**。
+  秘書 / boss / meer / boost / okaeri 等の別役割セッションが同じ
+  物理マシンで走っても、記憶は混ざらない。v1 で確立した
+  「親 CLAUDE.md を辿らない」規律を継承。
 - スキーマは `hooks/lib/schema.sql` を初回に流す。
 - マイグレーションは `PRAGMA user_version` で管理。
-  列が増えても既存 DB は自動で追随する。
+  列型変更や UNIQUE 後付けは dual-write cutover pattern を使う
+  (migration DSL の導入は v3.1 候補)。
 - **今の INBOX (v2) 利用者が v3 に上げても壊れない**
-  (INBOX は残す、初回起動で空の DB が作られるだけ)。
+  (INBOX は残る、初回起動で空の DB が作られるだけ、Dreaming が動くまで
+  MCP は空を返す)。
+- **OneDrive / Dropbox 同期回避** は project ローカル DB 採用で
+  基本的に自然解消 (project ディレクトリを同期対象から外していれば済む)。
+  global path (`~/.claude/`) は Windows OneDrive で `.db-wal` が
+  掴まれる事故が起こるが、v3 は project ローカルなのでこれを踏まない。
 
 ---
 
@@ -643,15 +836,18 @@ INBOX は残る (人が読む用 + 冗長化)
 | 事実そのものが失われる (1 年前の顧客名等) | **防げる** |
 | なぜ重要だったかが消える | **防げる** (importance_labels) |
 | 訂正した記憶が古い形で残り続ける | **防げる** (supersedes / valid_to) |
-| AI が勝手に推定した内容がユーザー発話に混ざる | **防げる** (assigned_by 分離) |
-| 質問の性格に応じて呼び出しが変わる | **防げる** (Retrieval Score 動的) |
-| **「その話、誰から聞いた?」に答えられない** | **防げる** (evidence) |
-| **分類スキーマの後の変更で古い記憶が使えなくなる** | **防げる** (Event Sourcing、Dreaming 回し直し) |
-| **「先週の時点で何を知っていた?」が再現できない** | **防げる** (events の順序で time travel) |
+| AI が勝手に推定した内容がユーザー発話に混ざる | **防げる** (assigned_by 分離 + source_authority) |
+| 質問の性格に応じて呼び出しが変わる | **防げる** (RRF + intent) |
+| 「その話、誰から聞いた?」に答えられない | **防げる** (evidence) |
+| 分類スキーマの後の変更で古い記憶が使えなくなる | **防げる** (Event Sourcing + classifier_version) |
+| 「先週の時点で何を知っていた?」が再現できない | **防げる** (events の順序で time travel) |
 | 圧縮で流れを見失う | v2 で防いだ |
 | 判断基準が薄れる | v1 で防いだ |
 | GB 単位の記憶を残す | **防げる** (継続運用者に効く) |
-| **記憶同士の関係を辿る (「なぜこうなった?」の連鎖)** | v3.1+ (edges 表は用意、辿る MCP は後で) |
+| API 費用の青天井 | **防げる** (月額プラン内 + 1 日 batch 単位) |
+| 別 lane の記憶が混ざる (人格の越境汚染) | **防げる** (project ローカル DB) |
+| Dreaming が「なぜその分類をしたか」が追えない | **防げる** (reasoning_trace) |
+| **記憶同士の関係を辿る (「なぜこうなった?」の連鎖)** | v3.1+ (edges は今は入れない) |
 | 相手の言葉の読み違い | 防げない |
 | 名寄せの初回誤判定 | `aliases_pending` で緩和 (根絶しない) |
 
@@ -662,13 +858,15 @@ INBOX は残る (人が読む用 + 冗長化)
 
 ## この先 (v3.1+ の余地、実装しない)
 
-将来のために形だけ入れておく。
+将来のために枠だけ残す。
 
-- **Memory Graph の走査** — `edges` 表は今から入れる。読む MCP tool
-  (`recall_related`) は使い方が固まってから。
+- **Memory Graph の走査** — `edges` 表を追加、`recall_related` MCP tool。
+  from_uuid / to_uuid で memory_uuid 参照する形にする (rebuild で orphan にしない)。
 - **ベクトル検索** — `sqlite-vss` で embedding 列を追加。
-  FTS5 の rank と加算するだけ。既存 API を壊さない。
+  RRF の semantic 軸を FTS + ベクトルの併用に。既存 API を壊さない。
 - **他 LLM 対応** — DB は Claude 専用ではない。GPT / Gemini / Qwen / Codex /
   Cursor が同じ SQLite を読み書きできる。MCP tool の interface が共通なら、
   それぞれの hook 実装があればよい。**記憶レイヤーだけ共有される**姿。
   (この位置づけは README 側に書く。仕様は変えない)
+- **Global 集約 tool** — 各 project の `.nenrin/nenrin.db` を後付けで集めて
+  横断分析する外部 tool。base 設計は隔離のまま、必要になったら import。

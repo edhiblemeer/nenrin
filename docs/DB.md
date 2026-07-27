@@ -100,16 +100,51 @@ CREATE VIRTUAL TABLE episodes_fts USING fts5(
   tokenize='trigram'   -- 日本語も引ける (unicode61 だと弱い)
 );
 
--- ラベル (HBidea の議論で決まった「重要度ラベル」)
+-- 年輪ラベル (root/trunk/branch/leaf/candidate/archived)
 CREATE TABLE labels (
   episode_id  INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
-  label       TEXT NOT NULL,             -- 'root'|'trunk'|'branch'|'leaf'|'candidate'|'archived'
+  label       TEXT NOT NULL,
   set_by      TEXT NOT NULL,             -- 'dreaming' | 'user' | 'auto'
   set_at      INTEGER NOT NULL,
   PRIMARY KEY (episode_id, label)
 );
 
 CREATE INDEX idx_labels_label ON labels(label);
+
+-- 対象 (誰・何の話か)。Dreaming の「名寄せ」の結果を canonical_name に置く。
+-- 別名で書かれた episodes を、canonical で引き寄せる。
+CREATE TABLE entities (
+  episode_id      INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  entity_type     TEXT NOT NULL,         -- 'person' | 'customer' | 'project' | 'file' | 'url'
+  raw_name        TEXT NOT NULL,         -- 本文中に現れた表記 (「藍」「Ai さん」)
+  canonical_name  TEXT NOT NULL,         -- 寄せ先 (「藍さん」)
+  extracted_by    TEXT NOT NULL,         -- 'dreaming' | 'user'
+  extracted_at    INTEGER NOT NULL,
+  PRIMARY KEY (episode_id, entity_type, canonical_name)
+);
+
+CREATE INDEX idx_entities_canonical ON entities(entity_type, canonical_name);
+
+-- トピック (何の件か)。自由タグ。1 episode に複数許す。
+CREATE TABLE topics (
+  episode_id    INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  topic         TEXT NOT NULL,           -- 'LINE broadcast' / 'P/L 6月' / '検疫所' 等
+  extracted_by  TEXT NOT NULL,
+  extracted_at  INTEGER NOT NULL,
+  PRIMARY KEY (episode_id, topic)
+);
+
+CREATE INDEX idx_topics_topic ON topics(topic);
+
+-- 名寄せの保留 (Dreaming が確信を持てなかった候補)
+CREATE TABLE aliases_pending (
+  entity_type   TEXT NOT NULL,
+  raw_name      TEXT NOT NULL,
+  candidate     TEXT NOT NULL,           -- 寄せ先候補
+  confidence    REAL NOT NULL,
+  first_seen    INTEGER NOT NULL,
+  PRIMARY KEY (entity_type, raw_name, candidate)
+);
 
 -- Dreaming の記録 (何を、いつ、いくつ処理したか)
 CREATE TABLE dreamings (
@@ -164,8 +199,26 @@ importance ×   verified_at
 
 ## Dreaming (夜の処理)
 
-新しい `episodes` を **要約 / ラベル付け / 昇格 / 剪定** する。
-これが「木が育つ」の部分にあたる。
+**v3 の本体はここ**。DB は入れ物にすぎない。
+断片を意味の塊に組み直し、SQL 上に **カテゴリと分類** をつけていくのが
+Dreaming の仕事になる。
+
+脳が睡眠中にやっていることに近い。日中に触れたものは
+そのままでは断片で、寝ている間に「これはあの件」「これはあの人」と
+束ねられて、翌日に取り出せる形になる。ここも同じ姿勢で作る。
+
+### 入力ソース (2つだけ)
+
+Dreaming が読むのは 2 つ。**hook が既に書いてくれているもの**を使う。
+新たに保存を追加しない。
+
+| 出所 | 中身 | 頻度 |
+|---|---|---|
+| `.nenrin/inbox/YYYY-MM-DD.md` | 現在地・ログ (モデルが自分の言葉で残した記録) | 1 日分 |
+| `episodes` の `kind='compact_boundary'` 行 | PreCompact 時の境界メモ (どこで切れたか) | 圧縮ごと |
+
+INBOX の md は Dreaming の前段で `episodes` に**取り込み**、
+以後は SQL 経由で扱う。md 本体は残す (人が読める形は消さない)。
 
 ### いつ走らせるか
 
@@ -180,16 +233,42 @@ importance ×   verified_at
 **cron を止めれば Dreaming は走らない**。それだけの話にしておく。
 「動いていない」は環境の状態であって、hook が判断すべきことではない。
 
-### 中で何をするか
+### 中で何をするか (5 段)
 
 ```
-1. 直近の episodes を取り出す (前回 Dreaming 以降)
-2. Claude に投げて要約させる
-3. ラベルを付ける (candidate / trunk / branch / leaf)
-4. 昇格判定 (何度も参照されているものは trunk へ)
-5. 剪定 (verified_at が古く importance=0 のものを archived へ)
-6. dreamings 表に結果を書く (seq を1増やす)
+1. 取り込み   INBOX の md と PreCompact の記録を episodes に入れる
+2. 分類      各 episode に「対象 / トピック / 重要度 / プロジェクト」を付ける
+3. 名寄せ    同じ人・同じ件を1つにまとめる (「藍さん」「藍」「Ai さん」等)
+4. 昇格      何度も参照される candidate を trunk へ引き上げる
+5. 剪定      verified_at が古く importance=0 のものを archived にする
+             (削除ではなく順位を下げる)
 ```
+
+各 episode に **4 つの軸** を付ける。読み出しはこの軸で絞る。
+
+| 軸 | 目的 | 例 |
+|---|---|---|
+| **対象 (entity)** | 誰・何の話か | `person:藍さん` / `customer:市川儀和` / `project:tasteck` |
+| **トピック (topic)** | 何の件か | `LINE broadcast` / `P/L 6月` / `検疫所` |
+| **重要度 (importance)** | 返却順位に効く | 0 / 1 / 2 |
+| **年輪 (label)** | 幹か葉か | root / trunk / branch / leaf / candidate / archived |
+
+- **対象** と **トピック** は Dreaming が本文から抽出する。人手で決めない。
+  (自由タグにしないと、想定していない話題を落とすため)
+- **重要度** の初期値は 0。参照回数や importance の伝播で上がる。
+- **年輪** の初期値は candidate。何度か引かれると trunk へ昇格。
+
+### 「きれいに分類する」の中身
+
+「なんとなく分ける」でなく、次の 2 つを Dreaming が毎回チェックする。
+
+1. **同じ対象が別名になっていないか** (名寄せ)
+   - 「藍さん」「藍」「Ai さん」→ すべて `person:藍さん` に寄せる
+   - Dreaming が候補を作り、conflict が残るものは `stats.aliases_pending` に積む
+2. **1 つの episode が複数の分類にまたがっていないか** (分解)
+   - 「6月 P/L で藍さんの給料が double count」 は
+     - `person:藍さん` + `topic:P/L 6月` + `topic:給料 double count`
+   - 1 episode 複数タグを許す。片方だけで引いても両方から辿れる
 
 **削除はしない、ラベルを変えるだけ**。
 消したものは返せない。剪定は返却順位を下げるだけの操作にする。
@@ -219,6 +298,19 @@ nenrin.by_label:
   args: { label: string, limit?: int (default 10) }
   returns: [...]
   behavior: root / trunk / branch / leaf 等でフィルタ
+
+nenrin.by_entity:
+  args: { entity_type: string, name: string, limit?: int (default 10) }
+  returns: [...]
+  behavior: |
+    canonical_name で完全一致。人名や顧客名で一気に履歴を引ける。
+    例: entity_type='person', name='藍さん'
+
+nenrin.by_topic:
+  args: { topic: string, limit?: int (default 10) }
+  returns: [...]
+  behavior: |
+    トピックで絞る。前方一致も許す (「P/L」で「P/L 6月」も引ける)。
 
 nenrin.stats:
   args: {}

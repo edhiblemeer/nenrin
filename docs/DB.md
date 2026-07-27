@@ -54,27 +54,44 @@ SQLite + FTS5 で GB 単位までは実用速度。
 
 ---
 
-## 3 層のアーキテクチャ
+## 3 層のアーキテクチャ (Event Sourcing)
 
 ```
-[hooks]           [SQLite]           [MCP tools]
-────────          ────────           ──────────
-書く                残す                 読む
-(自動)              (残す)               (モデルが必要な時)
+[hooks]          [SQLite: events]        [Projection]         [MCP tools]
+────────         ─────────────────       ──────────           ──────────
+書く              残す (immutable)         組み直す               読む
+(自動)                                      (Dreaming)
 
 PreCompact  ─┐
-UserPrompt  ─┼──▶  memories            search   (動的スコア)
-Dreaming    ─┘     labels              recall_by_entity
-                   memory_labels       recall_by_topic
-                   entities            recall_by_label
-                   topics              recent
-                   dreamings           stats
-                   tool_calls
+UserPrompt  ─┼──▶  events (append-only) ──▶ memories  ──────▶  search
+Dreaming    ─┘     evidence                labels               recall_by_*
+                                           memory_labels        recent
+                                           entities             stats
+                                           topics
+                                           edges (将来)
+                                           ────────────
+                                           tool_calls
+                                           dreamings
 ```
 
-- **書くのは hooks** — 意識せずに溜まる
-- **残すのは SQLite** — 索引が効く形。剪定は義務ではない
-- **読むのは MCP tools** — モデルが必要な時に呼ぶ。常時ロードしない
+**Event が生 data。Memory は Projection**。
+
+- `events` は append-only, immutable。書き足すだけで消さない
+- `memories` は Dreaming が events を再解釈して作り直す (**何度でも作り直せる**)
+- `supersedes` / `valid_to` は Event の順序から復元できるので、
+  projection 側にだけ持てば済む (events の schema は素直に保てる)
+- **過去のある時点の memory state を再構築できる** (「先週の時点で何を知っていた?」に答えられる)
+- 分類の付け直し・スキーマ変更に強い (Dreaming を回し直せば新しい projection ができる)
+
+書き込みの流れ:
+
+- **書くのは hooks** → events に append (壊せない生 data)
+- **組み直すのは Dreaming** → events を読んで memories を作り直す
+- **読むのは MCP tools** → memories を動的スコアで返す
+- **証拠 (Evidence) は events と一緒に残す** → 後で「なぜそう判断した?」に辿れる
+
+**events は消さない。memories は捨てて作り直す**。
+これが Event Sourcing の骨。
 
 ---
 
@@ -174,6 +191,45 @@ Dreaming    ─┘     labels              recall_by_entity
 
 ## スキーマ
 
+### Event 層 (生 data・append-only)
+
+```sql
+-- 起きた出来事の生記録。Dreaming が読み直せるように残す。
+-- ここに入るのは「入力」であって、解釈済みの記憶ではない。
+CREATE TABLE events (
+  id           INTEGER PRIMARY KEY,
+  session_id   TEXT NOT NULL,
+  cwd          TEXT NOT NULL,
+  event_type   TEXT NOT NULL,          -- 'user_utterance'|'model_utterance'|
+                                       -- 'compact_boundary'|'inbox_snapshot'|
+                                       -- 'tool_call'|'file_write'|...
+  content      TEXT NOT NULL,          -- 生テキスト or JSON
+  occurred_at  INTEGER NOT NULL,
+  dream_seq    INTEGER NOT NULL,       -- 発生時点で「まだ処理していない」= 現在の seq
+  created_at   INTEGER NOT NULL
+);
+
+CREATE INDEX idx_ev_seq    ON events(dream_seq);
+CREATE INDEX idx_ev_type   ON events(event_type);
+CREATE INDEX idx_ev_cwd    ON events(cwd, dream_seq);
+
+-- Event の証拠 (Evidence)。1 event に複数の証拠が付くことがある。
+-- 「その話、誰から聞いた?」 に答えられるようにする。
+CREATE TABLE evidence (
+  id             INTEGER PRIMARY KEY,
+  event_id       INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  evidence_type  TEXT NOT NULL,        -- 'message_id'|'tool_result'|'github_commit'|
+                                       -- 'calendar_event'|'mail_id'|'image_path'|'url'
+  reference      TEXT NOT NULL,        -- id / URL / path
+  captured_at    INTEGER NOT NULL
+);
+
+CREATE INDEX idx_evid_event ON evidence(event_id);
+CREATE INDEX idx_evid_type  ON evidence(evidence_type);
+```
+
+### Projection 層 (Dreaming が作り直す)
+
 ```sql
 CREATE TABLE memories (
   id                INTEGER PRIMARY KEY,
@@ -192,11 +248,13 @@ CREATE TABLE memories (
   supersedes        INTEGER REFERENCES memories(id),
 
   source_path       TEXT,
+  source_event_id   INTEGER REFERENCES events(id),  -- どの event から派生した projection か
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL
 );
 
 CREATE INDEX idx_mem_dream_seq   ON memories(dream_seq);
+CREATE INDEX idx_mem_source_ev   ON memories(source_event_id);
 CREATE INDEX idx_mem_cwd         ON memories(cwd, dream_seq);
 CREATE INDEX idx_mem_supersedes  ON memories(supersedes);
 CREATE INDEX idx_mem_valid       ON memories(valid_to);
@@ -280,6 +338,25 @@ CREATE TABLE dreamings (
 );
 
 ----------------------------------------------------------------------
+-- Memory Graph (edges) — 将来拡張の余地。今は書き込むだけ、読みは v3.1+
+-- 「Okaeri → LINE → 通知 → 朝配信 → 指定時刻」のような関係チェーンを辿るため。
+-- SQLite の WITH RECURSIVE で辿れる。後段で Kuzu 等に export も可能。
+----------------------------------------------------------------------
+
+CREATE TABLE edges (
+  id             INTEGER PRIMARY KEY,
+  from_memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  to_memory_id   INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  relation_type  TEXT NOT NULL,        -- 'supersedes'|'caused_by'|'refers_to'|'part_of'|'contradicts'
+  weight         REAL DEFAULT 1.0,
+  assigned_by    TEXT NOT NULL,
+  created_at     INTEGER NOT NULL
+);
+
+CREATE INDEX idx_edges_from  ON edges(from_memory_id, relation_type);
+CREATE INDEX idx_edges_to    ON edges(to_memory_id, relation_type);
+
+----------------------------------------------------------------------
 -- 名寄せの保留
 ----------------------------------------------------------------------
 
@@ -337,6 +414,8 @@ Retrieval Score =
   + 明示重要度           (importance_level を数値化: critical=4/high=3/normal=2/low=1)
   + 未解決性             (labels に 'unresolved' があれば加点)
   + 明示由来ボーナス     (assigned_by='user_explicit' に加点)
+  + 証拠強度             (evidence の種類で重みづけ:
+                          github_commit / calendar_event > mail_id > tool_result > model_inferred)
   - 失効ペナルティ       (valid_to を過ぎている / supersedes 対象になっている場合に減点)
   - 低信頼ペナルティ     (confidence が低い場合に減点)
 ```
@@ -387,21 +466,27 @@ INBOX の md は Dreaming の前段で `memories` に取り込む。
 **cron を止めれば Dreaming は走らない**。それだけ。
 「動いていない」は環境の状態であって、hook が判断すべきことではない。
 
-### 中で何をするか (6 段)
+### 中で何をするか (7 段)
 
 ```
-1. 取り込み   INBOX と PreCompact の記録を memories に入れる
-2. 分類       memory_type / importance_level / importance_labels を付ける
-3. 対象抽出   entities (人物・案件・顧客) を抜き出す
-4. 名寄せ     「藍」「Ai さん」→ canonical `藍さん` に寄せる
-5. 昇格 / 失効  何度も参照される candidate を trunk へ /
-              新しい記憶が supersedes する旧記憶に valid_to を打つ
-6. 剪定       importance=low + valid_to 過ぎ を archived に
-              (削除ではなく順位を下げる)
+1. Event 取り込み   INBOX と PreCompact の記録を events に append
+                    (INBOX の 1 エントリ = 1 event、evidence にファイルpath を残す)
+2. Projection 再構築 前回 Dreaming 以降の events を読み、memories に落とし直す
+3. 分類            memory_type / importance_level / importance_labels を付ける
+4. 対象抽出         entities (人物・案件・顧客) を抜き出す
+5. 名寄せ           「藍」「Ai さん」→ canonical `藍さん` に寄せる
+6. 関係付け         supersedes / caused_by / refers_to を edges に書く
+                    昇格 (何度も参照される candidate → trunk)
+                    失効 (新しい記憶が supersedes する旧記憶に valid_to)
+7. 剪定             importance=low + valid_to 過ぎ を archived に
+                    (削除ではなく順位を下げる)
 ```
 
-分類は Claude に本文を渡して JSON で返させる。
+分類は Claude に本文 (event の content) を渡して JSON で返させる。
 返ってきた JSON の shape を `assigned_by='dreaming'` として保存する。
+
+**分類スキーマが後で変わっても、events は生きているので、
+Dreaming を回し直せば新しい projection ができる**。これが Event Sourcing の効き所。
 
 ### 「きれいに分類する」の中身
 
@@ -560,11 +645,30 @@ INBOX は残る (人が読む用 + 冗長化)
 | 訂正した記憶が古い形で残り続ける | **防げる** (supersedes / valid_to) |
 | AI が勝手に推定した内容がユーザー発話に混ざる | **防げる** (assigned_by 分離) |
 | 質問の性格に応じて呼び出しが変わる | **防げる** (Retrieval Score 動的) |
+| **「その話、誰から聞いた?」に答えられない** | **防げる** (evidence) |
+| **分類スキーマの後の変更で古い記憶が使えなくなる** | **防げる** (Event Sourcing、Dreaming 回し直し) |
+| **「先週の時点で何を知っていた?」が再現できない** | **防げる** (events の順序で time travel) |
 | 圧縮で流れを見失う | v2 で防いだ |
 | 判断基準が薄れる | v1 で防いだ |
 | GB 単位の記憶を残す | **防げる** (継続運用者に効く) |
+| **記憶同士の関係を辿る (「なぜこうなった?」の連鎖)** | v3.1+ (edges 表は用意、辿る MCP は後で) |
 | 相手の言葉の読み違い | 防げない |
 | 名寄せの初回誤判定 | `aliases_pending` で緩和 (根絶しない) |
 
 **「思い出せる」が到達点で「間違えない」ではない**。
 思い出せるようにする仕組みが、v1 / v2 / v3 で一通り揃うことになる。
+
+---
+
+## この先 (v3.1+ の余地、実装しない)
+
+将来のために形だけ入れておく。
+
+- **Memory Graph の走査** — `edges` 表は今から入れる。読む MCP tool
+  (`recall_related`) は使い方が固まってから。
+- **ベクトル検索** — `sqlite-vss` で embedding 列を追加。
+  FTS5 の rank と加算するだけ。既存 API を壊さない。
+- **他 LLM 対応** — DB は Claude 専用ではない。GPT / Gemini / Qwen / Codex /
+  Cursor が同じ SQLite を読み書きできる。MCP tool の interface が共通なら、
+  それぞれの hook 実装があればよい。**記憶レイヤーだけ共有される**姿。
+  (この位置づけは README 側に書く。仕様は変えない)

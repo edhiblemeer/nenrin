@@ -29,6 +29,14 @@ import { today } from "./lib/paths.ts";
 
 const REINJECT_TOKENS = parseInt(process.env.NENRIN_REINJECT_TOKENS ?? "60000", 10);
 
+/**
+ * --no-anchor : PERSONA ANCHOR の再注入を行わず、現在地の書き出しだけを担当する。
+ *
+ * v1 のプラグインを入れたまま v2 を並走させる場合に使う。両方がアンカーを
+ * 注入すると二重に出るため、アンカーは片方に任せる。
+ */
+const NO_ANCHOR = process.argv.includes("--no-anchor");
+
 /** 実測が貯まるまでの暫定値。1M コンテキストを想定して置いている。 */
 const CHECKPOINT_FALLBACK = parseInt(process.env.NENRIN_CHECKPOINT_TOKENS ?? "250000", 10);
 /** 1周期あたり何回 書かせるか。3 なら最後の1回が周期の 2/3 あたりに来る。 */
@@ -130,7 +138,7 @@ async function main() {
     }
 
     // 2) PERSONA ANCHOR の再注入
-    if (tokens - (s.lastInjectTokens ?? 0) >= REINJECT_TOKENS) {
+    if (!NO_ANCHOR && tokens - (s.lastInjectTokens ?? 0) >= REINJECT_TOKENS) {
       const anchor = extractAnchor(cwd);
       if (anchor) {
         s.lastInjectTokens = tokens;

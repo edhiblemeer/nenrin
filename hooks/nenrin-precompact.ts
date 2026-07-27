@@ -15,10 +15,81 @@
  * Safety: 何が起きても黙って正常終了する。ただし諦めた事実だけは数える。
  */
 
+import { existsSync, readFileSync, appendFileSync, mkdirSync } from "node:fs";
 import { readHookInput, loadState, saveState, sessionOf, recordGiveUp } from "./lib/hookio.ts";
 import { appendCompactRecord } from "./lib/inbox.ts";
 import { estimateTokens } from "./lib/tokens.ts";
 import { openDB, appendEvent } from "./lib/db.ts";
+import { inboxPath, inboxDir, today } from "./lib/paths.ts";
+
+/**
+ * v3 追加: モデルが checkpoint を書き忘れた場合の fallback。
+ * transcript.jsonl の末尾 N ターンから生 user/model 発話を抽出し、
+ * INBOX md の「## ログ」節に自動 append する。
+ *
+ * 「圧縮で失われるのが怖い」という代表 review (2026-07-27) 起源。
+ * モデル判断に頼らない安全網として動く。1 dump は 5000 文字で cap。
+ */
+const TRANSCRIPT_DUMP_MAX_CHARS = 5000;
+const TRANSCRIPT_DUMP_LAST_LINES = 40;
+
+function dumpTranscriptToInbox(cwd: string, transcriptPath: string): boolean {
+  try {
+    if (!transcriptPath || !existsSync(transcriptPath)) return false;
+    // jsonl 末尾 N 行を読む (大きい transcript でも省メモリで済ませたいが、
+    // MVP は全読み → 末尾 N 行 slice で十分。GB は無いので。)
+    const raw = readFileSync(transcriptPath, "utf8");
+    const lines = raw.split("\n").filter(Boolean);
+    const tail = lines.slice(-TRANSCRIPT_DUMP_LAST_LINES);
+
+    const extracts: string[] = [];
+    for (const line of tail) {
+      try {
+        const j = JSON.parse(line);
+        const type = j.type ?? j.message?.role;
+        if (type === "user" || type === "assistant") {
+          const role = type === "user" ? "user" : "model";
+          const content = j.message?.content ?? j.content ?? "";
+          const text = typeof content === "string"
+            ? content
+            : Array.isArray(content)
+              ? content.map((c: unknown) => {
+                  if (typeof c === "string") return c;
+                  const co = c as { type?: string; text?: string };
+                  return co.type === "text" ? (co.text ?? "") : "";
+                }).join("")
+              : "";
+          const oneLine = text.replace(/\s+/g, " ").trim().slice(0, 200);
+          if (oneLine) extracts.push(`  - [${role}] ${oneLine}`);
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!extracts.length) return false;
+
+    // 5000 文字 cap (超過分は切り捨てて "[…]" 付ける)
+    let body = extracts.join("\n");
+    if (body.length > TRANSCRIPT_DUMP_MAX_CHARS) {
+      body = body.slice(0, TRANSCRIPT_DUMP_MAX_CHARS) + "\n  - […truncated by nenrin]";
+    }
+
+    const d = new Date();
+    const p = (n: number) => String(n).padStart(2, "0");
+    const hhmm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+    const header = `\n- ${hhmm} 圧縮直前の transcript 末尾 dump (nenrin fallback / モデルの checkpoint 忘れ対策):\n`;
+
+    try {
+      mkdirSync(inboxDir(cwd), { recursive: true });
+    } catch {
+      /* ignore */
+    }
+    appendFileSync(inboxPath(cwd, today()), header + body + "\n", "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function stamp(): string {
   const d = new Date();
@@ -66,6 +137,15 @@ async function main() {
 
     if (!appendCompactRecord(cwd, line)) {
       recordGiveUp("precompact: INBOX へ追記できなかった");
+    }
+
+    // v3 fallback: モデルが checkpoint を書き忘れても transcript 末尾を
+    // 生 dump しておく。Dreaming がこれを読んで memory 抽出できる。
+    if (transcript_path) {
+      const dumped = dumpTranscriptToInbox(cwd, transcript_path);
+      if (!dumped) {
+        // 読めなかった / 抽出 0 件は正常な状況 (INBOX 追記だけ動けば良い)
+      }
     }
 
     // v3: events にも同じ境界を append。DB が無い/開けない環境では黙って

@@ -46,7 +46,22 @@ A persona layer for AI coding agents (Claude Code) that survives long, always-on
 1. **PERSONA ANCHOR** — `CLAUDE.md` 先頭に置く判断基準ブロック（[根]/[幹]/[役割]）。compact後に自動再読込される位置。
 2. **Canary** — 各セッションが自分を表すアイコンを応答冒頭に毎回付ける。消えたら＝人格が薄れたサイン＝即読み直し。出力で観測するので自己申告より信頼できる。
 3. **Auto re-inject hook** — 一定トークン経過で PERSONA ANCHOR を context に再注入。薄れる前に予防。
-4. **(将来) Brewing at compact** — compact＝年輪の節目。PreCompactで今季の判断を年輪として追記、たまに剪定。
+4. **Checkpoint at compact** — compact＝節目。圧縮が来る前に「いま何の途中か」を自分の言葉で書き、圧縮の直後に読み直す。→ [docs/CHECKPOINT.md](docs/CHECKPOINT.md)
+5. **(将来) Brewing** — 節目で今季の判断を年輪として追記、たまに剪定。
+
+### 何を解いているか
+
+人格が薄れる（1〜3）と、**いま何の途中かを見失う**（4）は別の問題で、薬が違う。
+
+| | 消えるもの | 本人が気づけるか | 効く仕組み |
+|---|---|---|---|
+| A | 事実 | 気づける（思い出そうとする） | 検索（nenrin の外） |
+| B | 判断基準 | **気づけない** | 常時ロード + カナリア |
+| C | いま何の途中か | 半分気づける | checkpoint |
+
+B が検索で解けないのは、**薄れている本人が「今これを思い出すべきだ」と判断できない**ため。
+だから常時ロードとカナリアが要る。C は逆に、圧縮という**明確な断絶の瞬間**があるので、
+そこで書いて・そこで戻せばよい。
 
 ## Install
 
@@ -75,11 +90,14 @@ Claude Code から、GitHubリポジトリをマーケットプレイスとし�
 | env | default | 意味 |
 |---|---|---|
 | `NENRIN_REINJECT_TOKENS` | `60000` | 再注入フックの発火閾値。前回注入からこのトークン数（推定）経過で PERSONA ANCHOR を再注入する。短いセッション主体なら下げる。|
+| `NENRIN_CHECKPOINT_TOKENS` | `150000` | 「いま何の途中か」を書かせる間隔。圧縮が起きる間隔より十分小さくしておく。→ [docs/CHECKPOINT.md](docs/CHECKPOINT.md) |
 
 - 閾値判定は**絶対量でなく「前回注入からの増分」**。起動直後に現在量をベースライン記録し、そこから閾値分が経過すると発火する。
 - フック（UserPromptSubmit）は**セッション起動時にロード**される。インストール直後の既存セッションに効かせるには再起動が要る（コマンドは `/reload-plugins` で即有効）。
 - アンカーの探索は**プロジェクトローカルのみ**（`cwd/CLAUDE.md` と `cwd/.claude/CLAUDE.md`）。親ディレクトリ（`../`）は辿らない — 親に別目的の CLAUDE.md（モノレポ親やハブ）があると、その人格を誤継承してしまう（人格の越境汚染）ため。人格は自分のプロジェクト内に置く。
 - PERSONA ANCHOR 未設置のプロジェクトでは**何もしない**（no-op）。アンカー有りのプロジェクトだけが対象。
+- 現在地（checkpoint）の置き場は `<プロジェクト>/.nenrin/inbox/YYYY-MM-DD.md`。会話の断片が入るので、**既定では git に含めないことを推奨**（`.nenrin/` を .gitignore へ）。
+- hook が黙って諦めた回数は `~/.claude/nenrin-state.json` の `giveUps` に日付ごとに記録される。安全弁が自分の失敗まで隠すと、効いていないことに気づけないため。
 
 ## Status
 

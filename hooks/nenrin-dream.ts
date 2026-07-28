@@ -115,11 +115,27 @@ async function main() {
         // 空ファイルは skip
         if (!content.trim()) continue;
 
-        // 巨大な INBOX (65KB 超) は先頭だけ切って残りは truncation 印を末尾に
-        const HARD_CAP = 60000;
+        // 巨大な INBOX は先頭だけ切って残りは truncation 印を末尾に。
+        // SQLite の CHECK (length(content) < 65536) は UTF-8 byte 数だが、
+        // JavaScript の content.length は UTF-16 code unit 数 (chars)。日本語 3
+        // bytes/char で 60000 chars = 最大 180,000 bytes になり CHECK 発火 →
+        // e76c116 の silent skip 経路 (giveUps 記録) に落ちる。byte 数で判定し、
+        // binary search で truncate 位置を精密決定して情報損失を最小化する。
+        const CONTENT_HARD_CAP_BYTES = 60000; // CHECK 65,536 に marker 余裕
+        const MARKER = "\n\n[truncated by nenrin-dream]";
         let truncated = false;
-        if (content.length > HARD_CAP) {
-          content = content.slice(0, HARD_CAP) + "\n\n[truncated by nenrin-dream]";
+        if (Buffer.byteLength(content, "utf8") > CONTENT_HARD_CAP_BYTES) {
+          const budget = CONTENT_HARD_CAP_BYTES - Buffer.byteLength(MARKER, "utf8");
+          let lo = 0, hi = content.length;
+          while (lo < hi) {
+            const mid = Math.ceil((lo + hi + 1) / 2);
+            if (Buffer.byteLength(content.slice(0, mid), "utf8") <= budget) {
+              lo = mid;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          content = content.slice(0, lo) + MARKER;
           truncated = true;
         }
 

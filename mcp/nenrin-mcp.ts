@@ -845,20 +845,41 @@ async function toolDreamCommit(
     let inserted = 0;
     let skipped_missing_label = 0;
 
+    // ★2026-07-30 追加: 連番を 既にある分の続きから振る★
+    //
+    //   uuid = hash(batch_id : 連番 : classifier : projection) なので、
+    //   連番を毎回 0 から振ると ★同じ batch へ二度 commit できません。★
+    //   実測 2026-07-30: 一度 classify した batch（記憶12件）へ足そうとして
+    //   UNIQUE constraint failed: memories.memory_uuid で ★12件 全部 落ちました。★
+    //
+    //   ★これは「増えた分だけ取り込む」直しと正面から衝突します。★
+    //   紙が伸びて batch が partial に戻ると、その日はもう記憶を足せません。
+    //   ＝ 取り込みは直ったのに ★記憶には入らない★ という形になります。
+    //   そして落ち方が全件なので、★1件でも重なると その日の分が丸ごと入りません。★
+    //
+    //   → 既にある最大の連番の ★続きから★ 振る。過去の行には触りません。
+    const seqRow = db
+      .query(
+        `SELECT COALESCE(MAX(within_batch_seq), -1) AS mx FROM memories WHERE batch_id = ?`,
+      )
+      .get(batch.id) as { mx: number } | undefined;
+    const seqBase = (seqRow?.mx ?? -1) + 1;
+
     // batch 単位のトランザクション
     db.exec("BEGIN");
     try {
       for (let i = 0; i < args.memories.length; i++) {
         const m = args.memories[i]!;
+        const seq = seqBase + i;
         const uuid = contentHash(
-          `${batch.id}:${i}:${batch.classifier_version}:${batch.projection_version}`,
+          `${batch.id}:${seq}:${batch.classifier_version}:${batch.projection_version}`,
         );
         const occurred = m.occurred_at ?? batch.started_at;
 
         insertMemory.run(
           uuid,
           batch.id,
-          i,
+          seq,
           batch.classifier_version,
           batch.projection_version,
           m.memory_type,

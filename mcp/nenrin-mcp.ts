@@ -239,6 +239,11 @@ const TOOL_SPECS: ToolSpec[] = [
                 type: "string",
                 description: "なぜこの分類にしたかの短い説明 (デバッグ性)",
               },
+              source_event_id: {
+                type: "integer",
+                description:
+                  "この記憶を取り出した event の id。★次に同じ batch を開いたとき、分類済みかどうかを機械で見分けるために使います（空だと見分けられません）。★",
+              },
             },
             required: ["memory_type", "content", "importance_level"],
           },
@@ -749,13 +754,69 @@ async function toolDreamGetBatch(
            AND event_type IN ('inbox_snapshot', 'compact_boundary')
          ORDER BY occurred_at`,
       )
-      .all(batch.batch_date);
+      .all(batch.batch_date) as Array<{ id: number }>;
+
+    // ★2026-07-30 追加: この batch に「既に入っている記憶」を必ず申告する★
+    //
+    //   実測でこうなりました。batch 1 は status='partial' でしたが、
+    //   ★既に記憶12件が入っていました。★ 紙が書き替わって再取り込みされ、
+    //   一度 classify 済みの batch が partial に戻ったためです。
+    //   そして dream_get_batch は ★分類済みの event も含めて全部★ 返していました。
+    //   結果、私は同じ event をもう一度 classify し、同じ中身を12件 足しかけました。
+    //
+    //   ★止めたのは uuid の UNIQUE 制約だけです。★
+    //   そして同じ日に私が入れた「連番を続きから振る」直しは、
+    //   ★まさにその UNIQUE 衝突を無くすもの★ なので、
+    //   単独で有効にすると ★二重の記憶が黙って入ります。★
+    //   （今朝の取り込みの直しと同じ形です。1つ直すと隣に穴が開く）
+    //
+    //   → 隠さず出す。source_event_id で紐付いていれば event 単位で印を付け、
+    //     紐付いていない古い行は ★「どの event から来たか記録が無い」と明記する。★
+    //     推測で除外しません（今朝それをやって二重取り込みを起こしました）。
+    const memCount = (
+      db
+        .query(`SELECT COUNT(*) AS n FROM memories WHERE batch_id = ?`)
+        .get(batch.id) as { n: number } | undefined
+    )?.n ?? 0;
+    const linkedIds = new Set(
+      (
+        db
+          .query(
+            `SELECT DISTINCT source_event_id AS eid FROM memories
+              WHERE batch_id = ? AND source_event_id IS NOT NULL`,
+          )
+          .all(batch.id) as Array<{ eid: number }>
+      ).map((r) => r.eid),
+    );
+    const unlinked = memCount - linkedIds.size;
+    const eventsMarked = events.map((e) => ({
+      ...e,
+      already_classified: linkedIds.has(e.id),
+    }));
+
+    let warning: string | undefined;
+    if (memCount > 0) {
+      warning =
+        `★この batch には既に記憶が ${memCount} 件 入っています。` +
+        (linkedIds.size > 0
+          ? `うち ${linkedIds.size} 件は event と紐付いており、該当 event には already_classified: true が付いています。`
+          : "") +
+        (unlinked > 0
+          ? `★${unlinked} 件は どの event から来たかが記録されていません（source_event_id が空）。` +
+            `よって already_classified が false でも「まだ分類していない」保証はありません。` +
+            `commit の前に、既にある記憶を nenrin.recent などで読み、同じ中身を足していないか ★自分の目で★ 確かめてください。★`
+          : "") +
+        `新しく足す分だけを渡してください。連番は既にある分の続きから振られるので、★二重に渡すと二重に入ります（UNIQUE では止まりません）。★`;
+    }
 
     return {
       batch,
-      events,
+      events: eventsMarked,
+      memories_already_committed: memCount,
+      memories_without_event_link: unlinked,
+      warning,
       guidance:
-        "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。1 event から複数 memory も可。抽出できるものが無ければ memories:[] で commit してください (batch は done になります)。importance_labels は permanent/decision/commitment/preference/identity/project_state/deadline/unresolved/correction/failure/transient から複数選択可。entities は表記ゆれを raw_name に、寄せ先を canonical_name に。",
+        "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。1 event から複数 memory も可。★どの event から取ったかを source_event_id に入れてください（次に開いたとき、分類済みかどうかが機械で分かるようになります）。★ 抽出できるものが無ければ memories:[] で commit してください (batch は done になります)。importance_labels は permanent/decision/commitment/preference/identity/project_state/deadline/unresolved/correction/failure/transient から複数選択可。entities は表記ゆれを raw_name に、寄せ先を canonical_name に。",
     };
   } finally {
     db.close();
@@ -778,6 +839,7 @@ type DreamMemoryInput = {
   occurred_at?: number;
   supersedes?: string;
   reasoning_trace?: string;
+  source_event_id?: number;
 };
 
 async function toolDreamCommit(
@@ -819,7 +881,7 @@ async function toolDreamCommit(
          memory_type, content, importance_level, confidence, assigned_by, locked,
          occurred_at, valid_from, valid_to, is_superseded, supersedes,
          reasoning_trace, source_event_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'dreaming', 0, ?, NULL, NULL, 0, ?, ?, NULL, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'dreaming', 0, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)`,
     );
     const insertMemLabel = db.prepare(
       `INSERT OR IGNORE INTO memory_labels (memory_uuid, label_id, weight, assigned_by, reason, created_at)
@@ -889,6 +951,10 @@ async function toolDreamCommit(
           occurred,
           m.supersedes ?? null,
           m.reasoning_trace ?? null,
+          // ★2026-07-30 追加: どの event から取ったかを残す★
+          //   これが空だと、次に同じ batch を開いたとき
+          //   ★分類済みかどうかを機械で見分けられません（実測 35件すべて空でした）。★
+          m.source_event_id ?? null,
           now,
           now,
         );

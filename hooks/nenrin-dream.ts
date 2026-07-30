@@ -106,10 +106,31 @@ async function main() {
         `SELECT MAX(source_line) AS cur FROM events
           WHERE source_path = ? AND event_type = 'inbox_snapshot'`,
       );
-      // ★この patch より前に入った行は source_line = 0 です★（移行の穴）
-      //   0 のままだと「まだ何も読んでいない」と読めてしまい、丸ごと二重に入ります。
-      //   その場合だけ、直前に入れた中身の byte 数を位置として使います。
-      const lastContentOf = db.prepare(
+      // ★2026-07-30 15:0x 追加。いちばん後ろの門★
+      //
+      //   ここまでの位置の計算が全部 間違っても、★同じ中身は二度 入りません。★
+      //   UNIQUE (transcript_path, source_path, source_line, content_hash) は
+      //   ★位置が違えば通してしまいます。★ 位置が戻ったときに効きません。
+      //   → 位置を見ずに「その紙で その中身が既に在るか」だけを見ます。
+      //
+      //   ★門を1枚 増やすのではなく、いちばん後ろに置く。★
+      //   前の門（位置の計算）が漏れても、ここで止まります。
+      const sameContentExists = db.prepare(
+        `SELECT 1 FROM events
+          WHERE source_path = ? AND event_type = 'inbox_snapshot' AND content_hash = ?
+          LIMIT 1`,
+      );
+      // ★2026-07-30 15:1x 追加。長さだけでは 書き替えが見えない★
+      //
+      //   実測（試験4）: 紙を縮めてから足し直し、★長さがちょうど位置と同じ★に戻ると、
+      //   「変わっていない」と判定して ★新しい中身が丸ごと落ちました。★
+      //   ＝ 元の不具合と同じ形です。★長さの比較は、書き替えを見られません。★
+      //
+      //   → 直前に入れた中身が、いまも紙の同じ場所に在るかを ★実際に照らします。★
+      //     在れば「位置まではそのまま」＝ 長さの比較を信じてよい
+      //     無ければ ★書き替えられた★ ＝ 先頭から読み直す
+      //   （切った印が付いている中身は照らせないので、そのときは照らしません）
+      const lastEventOf = db.prepare(
         `SELECT content FROM events
           WHERE source_path = ? AND event_type = 'inbox_snapshot'
           ORDER BY id DESC LIMIT 1`,
@@ -158,20 +179,39 @@ async function main() {
         let rewritten = false;
         if (prev) {
           const row = cursorOf.get(t.path) as { cur: number | null } | undefined;
-          let cursor = row?.cur ?? 0;
-          if (cursor === 0) {
-            // 移行: 古い行（source_line=0）から位置を作る
-            const lc = lastContentOf.get(t.path) as
-              | { content: string }
-              | undefined;
-            if (lc?.content) {
-              const body = lc.content.endsWith(MARKER)
-                ? lc.content.slice(0, -MARKER.length)
-                : lc.content;
-              cursor = Buffer.byteLength(body, "utf8");
+          const cursor = row?.cur ?? 0;
+          // ★2026-07-30 15:0x 削除した仕掛けについて（残しておく）★
+          //   ここには「古い行（source_line=0）なら、直前に入れた中身の byte 数を
+          //   位置として使う」という移行の仕掛けを書いていました。★消しました。★
+          //
+          //   ★貯めた中身の byte 数は、紙の中の位置とは別のものです。★
+          //   実測 2026-07-30: そこから作った位置が ★文字の真ん中★ に落ち、
+          //   subarray(from).toString("utf8") で壊れた1文字が 3 byte の別の字に化け、
+          //   長さが 4 byte 増えました。その位置が紙より大きくなったので
+          //   次の走りが「縮んだ＝書き替えられた」と判定し、先頭から読み直し、
+          //   60KB で切ったため ★位置が 92,382 → 59,969 へ戻り★、
+          //   ★既に入れた所をもう一度 入れました。★
+          //
+          //   ★推測して位置を作るのをやめます。位置=0 なら 0 から読み直します。★
+          //   同じ中身は上の門（sameContentExists）が止めるので、二重には入りません。
+          // ★位置までの紙が、いまも同じかを照らす★（長さでは書き替えが見えない）
+          let sameUpToCursor = true;
+          if (cursor > 0) {
+            const le = lastEventOf.get(t.path) as { content: string } | undefined;
+            if (le?.content && !le.content.endsWith(MARKER)) {
+              const len = Buffer.byteLength(le.content, "utf8");
+              const tail = raw
+                .subarray(Math.max(0, cursor - len), Math.min(cursor, totalBytes))
+                .toString("utf8");
+              sameUpToCursor = tail === le.content;
             }
           }
-          if (totalBytes > cursor) {
+
+          if (!sameUpToCursor) {
+            // ★書き替えられている★ — 長さが同じでも中身が違う（試験4で中身が落ちた形）
+            from = 0;
+            rewritten = true;
+          } else if (totalBytes > cursor) {
             from = cursor; // ★増えた分だけ読む★
           } else if (totalBytes < cursor) {
             // ★縮んだ = 書き替えられた★ → 丸ごと入れ直す。
@@ -182,6 +222,15 @@ async function main() {
           } else {
             continue; // 変わっていない
           }
+        }
+
+        // ★2026-07-30 15:0x 追加: 位置が文字の真ん中なら 文字の頭まで戻す★
+        //   UTF-8 の続きの byte は 10xxxxxx。そこから読むと1文字が化けます。
+        //   化けた字は 3 byte になるので ★数えた長さが実際より増えます。★
+        //   （実測: 4 byte ずれ → 位置が紙より大きくなり「縮んだ」と誤判定）
+        //   ★戻す方向は「前」です。★ 後ろへ進めると1文字 落とします。
+        while (from > 0 && from < totalBytes && (raw[from]! & 0xc0) === 0x80) {
+          from -= 1;
         }
 
         let content = raw.subarray(from).toString("utf8");
@@ -216,6 +265,9 @@ async function main() {
           content = kept + MARKER;
           truncated = true;
         }
+
+        // ★いちばん後ろの門★ — 位置の計算が間違っていても ここで止まる
+        if (sameContentExists.get(t.path, contentHash(content))) continue;
 
         const now = Date.now();
         const evId = appendEvent(db, {

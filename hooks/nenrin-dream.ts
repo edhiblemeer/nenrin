@@ -96,23 +96,95 @@ async function main() {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
+      // ★2026-07-30 追加: 取り込んだ所までの byte 位置を events.source_line に持つ★
+      //
+      //   これまで source_line は 0 固定でした（「丸ごと 1 event なので line は 0」）。
+      //   列を増やさずに済むので、ここに ★どこまで読んだか★ を入れます。
+      //   UNIQUE (transcript_path, source_path, source_line, content_hash) が
+      //   そのまま「同じ位置・同じ中身は二度入らない」保証として働きます。
+      const cursorOf = db.prepare(
+        `SELECT MAX(source_line) AS cur FROM events
+          WHERE source_path = ? AND event_type = 'inbox_snapshot'`,
+      );
+      // ★この patch より前に入った行は source_line = 0 です★（移行の穴）
+      //   0 のままだと「まだ何も読んでいない」と読めてしまい、丸ごと二重に入ります。
+      //   その場合だけ、直前に入れた中身の byte 数を位置として使います。
+      const lastContentOf = db.prepare(
+        `SELECT content FROM events
+          WHERE source_path = ? AND event_type = 'inbox_snapshot'
+          ORDER BY id DESC LIMIT 1`,
+      );
+      const bumpBatch = db.prepare(
+        `UPDATE dreaming_batches
+            SET events_processed = events_processed + 1,
+                status = 'partial',
+                notes = ?
+          WHERE id = ?`,
+      );
+
+      const MARKER = "\n\n[truncated by nenrin-dream]";
+
       let ingested = 0;
+      let appended = 0;
+      let rewrote = 0;
       for (const t of targets) {
         const prev = existsBatch.get(
           t.date,
           CLASSIFIER_VERSION,
           PROJECTION_VERSION,
         ) as Batch | undefined;
-        if (prev) continue; // 既に (partial or done) → skip
 
-        // INBOX md を丸ごと 1 event (inbox_snapshot) として append
-        let content = "";
+        // ★byte で扱う★ — 位置を byte で持つので、読む側も byte にする。
+        //   文字数で持つと、日本語で 1 文字 3 byte なので位置がずれます。
+        let raw: Buffer;
         try {
-          content = readFileSync(t.path, "utf8");
+          raw = readFileSync(t.path);
         } catch {
           continue;
         }
+        const totalBytes = raw.length;
         // 空ファイルは skip
+        if (!raw.toString("utf8").trim()) continue;
+
+        // ★どこから読むかを決める★
+        //
+        //   これが この patch の本体です。以前は ★行が1つでもあれば skip★ でした:
+        //       if (prev) continue;
+        //   その日の紙は 1日かけて増えるのに、★朝いちばんの版だけが入って★
+        //   それ以降 一度も入りません。実測 2026-07-30: 私の紙は 7KB → 83KB に
+        //   増えましたが、events に入っていたのは ★朝の分だけ★ でした。
+        //   ＝ 「動いています」も「入りました」も出るのに、★中身が入っていない★。
+        let from = 0;
+        let rewritten = false;
+        if (prev) {
+          const row = cursorOf.get(t.path) as { cur: number | null } | undefined;
+          let cursor = row?.cur ?? 0;
+          if (cursor === 0) {
+            // 移行: 古い行（source_line=0）から位置を作る
+            const lc = lastContentOf.get(t.path) as
+              | { content: string }
+              | undefined;
+            if (lc?.content) {
+              const body = lc.content.endsWith(MARKER)
+                ? lc.content.slice(0, -MARKER.length)
+                : lc.content;
+              cursor = Buffer.byteLength(body, "utf8");
+            }
+          }
+          if (totalBytes > cursor) {
+            from = cursor; // ★増えた分だけ読む★
+          } else if (totalBytes < cursor) {
+            // ★縮んだ = 書き替えられた★ → 丸ごと入れ直す。
+            //   byte 数で見ているので、書き替えを ★見落とさない★。
+            //   （行数で見ると、書き替えても行数が同じなら気づけません）
+            from = 0;
+            rewritten = true;
+          } else {
+            continue; // 変わっていない
+          }
+        }
+
+        let content = raw.subarray(from).toString("utf8");
         if (!content.trim()) continue;
 
         // 巨大な INBOX は先頭だけ切って残りは truncation 印を末尾に。
@@ -122,8 +194,9 @@ async function main() {
         // e76c116 の silent skip 経路 (giveUps 記録) に落ちる。byte 数で判定し、
         // binary search で truncate 位置を精密決定して情報損失を最小化する。
         const CONTENT_HARD_CAP_BYTES = 60000; // CHECK 65,536 に marker 余裕
-        const MARKER = "\n\n[truncated by nenrin-dream]";
         let truncated = false;
+        // ★実際に紙から読んだ所までの byte 位置★（切ったときは 切った所まで）
+        let consumedTo = from + Buffer.byteLength(content, "utf8");
         if (Buffer.byteLength(content, "utf8") > CONTENT_HARD_CAP_BYTES) {
           const budget = CONTENT_HARD_CAP_BYTES - Buffer.byteLength(MARKER, "utf8");
           let lo = 0, hi = content.length;
@@ -135,7 +208,12 @@ async function main() {
               hi = mid - 1;
             }
           }
-          content = content.slice(0, lo) + MARKER;
+          const kept = content.slice(0, lo);
+          // ★切った残りを捨てない★ — 位置を「切った所」までにしておくと、
+          //   次に走ったときに残りが続きから入ります。
+          //   以前は 60KB を超えた分が ★永久に入らなかった★（切った印だけ残る）。
+          consumedTo = from + Buffer.byteLength(kept, "utf8");
+          content = kept + MARKER;
           truncated = true;
         }
 
@@ -146,37 +224,62 @@ async function main() {
           content,
           occurred_at: t.mtime,
           source_path: t.path,
-          source_line: 0, // 丸ごと 1 event なので line は 0
+          source_line: consumedTo, // ★どこまで読んだか（byte）★
         });
 
-        // events が UNIQUE で衝突 (同じ日のファイル内容が既に append 済み) なら
-        // dreaming_batches も入れずに次へ
+        // events が UNIQUE で衝突 (同じ位置・同じ中身が既に append 済み) なら
+        // dreaming_batches も触らずに次へ
         if (evId === null) continue;
 
-        insertBatch.run(
-          t.date,
-          now, // started_at
-          null, // ended_at (LLM 呼び出し完了時に埋める)
-          1, // events_processed = inbox_snapshot 1 件
-          0, // memories_generated = 0 (LLM 未実行)
-          CLASSIFIER_VERSION,
-          PROJECTION_VERSION,
-          MODEL_ID_DEFAULT,
-          promptHash,
-          null,
-          null,
-          "partial", // LLM 呼び出しはまだ
-          truncated ? "truncated by nenrin-dream" : null,
-        );
-        ingested += 1;
+        if (prev) {
+          // ★行を作り直さない★ — UNIQUE (batch_date, classifier, projection) が
+          //   あるので INSERT すると失敗します。既にある行を数え上げます。
+          bumpBatch.run(
+            rewritten
+              ? "re-ingested whole file (shrunk = rewritten)"
+              : truncated
+                ? "appended (truncated; rest continues next run)"
+                : "appended",
+            prev.id,
+          );
+          // ★数える所を分ける★ — 追記と 入れ直しは 別の出来事です。
+          //   まとめて数えると、出す文が ★起きたことと違う★ ものになります。
+          //   実測 2026-07-30: 縮んだ紙を入れ直したのに「増えた分を追記」と出ました。
+          if (rewritten) rewrote += 1;
+          else appended += 1;
+        } else {
+          insertBatch.run(
+            t.date,
+            now, // started_at
+            null, // ended_at (LLM 呼び出し完了時に埋める)
+            1, // events_processed = inbox_snapshot 1 件
+            0, // memories_generated = 0 (LLM 未実行)
+            CLASSIFIER_VERSION,
+            PROJECTION_VERSION,
+            MODEL_ID_DEFAULT,
+            promptHash,
+            null,
+            null,
+            "partial", // LLM 呼び出しはまだ
+            truncated ? "truncated by nenrin-dream" : null,
+          );
+          ingested += 1;
+        }
       }
 
       // Ingest 件数を stdout に。SessionStart hook の stdout は context に注入されるので、
       // モデルに「今 dream ingest しました」を伝える一言だけ。何もしていない時は黙る。
-      if (ingested > 0) {
+      if (ingested > 0 || appended > 0 || rewrote > 0) {
+        // ★文をつなぎ合わせない★ — 語尾を後ろで足すと「追記ました」になります。
+        //   1つずつ 言い切った形で持ちます。
+        const parts: string[] = [];
+        if (ingested > 0) parts.push(`${ingested} 日分を新しく取り込みました`);
+        // ★追記した分も出す★ — 出さないと「静かなのは何も無かったから」と読めます。
+        //   今日 その読み方で、入っていない状態を「入っている」と思い込みました。
+        if (appended > 0) parts.push(`${appended} 日分の増えた分を追記しました`);
+        if (rewrote > 0) parts.push(`${rewrote} 日分は書き替えられていたので入れ直しました`);
         process.stdout.write(
-          `🌳 [nenrin dream] ${ingested} 日分の INBOX を events に取り込みました ` +
-            `(LLM 分類は次段の実装で).`,
+          `🌳 [nenrin dream] ${parts.join(" / ")} (LLM 分類は次段の実装で).`,
         );
       }
     } finally {

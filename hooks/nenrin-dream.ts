@@ -102,7 +102,11 @@ async function main() {
       //   列を増やさずに済むので、ここに ★どこまで読んだか★ を入れます。
       //   UNIQUE (transcript_path, source_path, source_line, content_hash) が
       //   そのまま「同じ位置・同じ中身は二度入らない」保証として働きます。
-      const cursorOf = db.prepare(
+      // ★2026-07-31 使わなくなりました（位置をやめて 節にしたため）★
+      //   消さずに残します。次に「位置で覚える」を思いついた人が、
+      //   ここに来て ★なぜやめたか★ を読めるようにするためです。
+      //   （やめた理由は下の「節にします」の所に実測つきで書いてあります）
+      const _cursorOf_unused = db.prepare(
         `SELECT MAX(source_line) AS cur FROM events
           WHERE source_path = ? AND event_type = 'inbox_snapshot'`,
       );
@@ -149,7 +153,7 @@ async function main() {
       let appended = 0;
       let rewrote = 0;
       for (const t of targets) {
-        const prev = existsBatch.get(
+        let prev = existsBatch.get(
           t.date,
           CLASSIFIER_VERSION,
           PROJECTION_VERSION,
@@ -167,105 +171,68 @@ async function main() {
         // 空ファイルは skip
         if (!raw.toString("utf8").trim()) continue;
 
-        // ★どこから読むかを決める★
+        // ★2026-07-31 06:3x 全面的に書き直しました。位置をやめて 節にします★
         //
-        //   これが この patch の本体です。以前は ★行が1つでもあれば skip★ でした:
-        //       if (prev) continue;
-        //   その日の紙は 1日かけて増えるのに、★朝いちばんの版だけが入って★
-        //   それ以降 一度も入りません。実測 2026-07-30: 私の紙は 7KB → 83KB に
-        //   増えましたが、events に入っていたのは ★朝の分だけ★ でした。
-        //   ＝ 「動いています」も「入りました」も出るのに、★中身が入っていない★。
-        let from = 0;
-        let rewritten = false;
-        if (prev) {
-          const row = cursorOf.get(t.path) as { cur: number | null } | undefined;
-          const cursor = row?.cur ?? 0;
-          // ★2026-07-30 15:0x 削除した仕掛けについて（残しておく）★
-          //   ここには「古い行（source_line=0）なら、直前に入れた中身の byte 数を
-          //   位置として使う」という移行の仕掛けを書いていました。★消しました。★
-          //
-          //   ★貯めた中身の byte 数は、紙の中の位置とは別のものです。★
-          //   実測 2026-07-30: そこから作った位置が ★文字の真ん中★ に落ち、
-          //   subarray(from).toString("utf8") で壊れた1文字が 3 byte の別の字に化け、
-          //   長さが 4 byte 増えました。その位置が紙より大きくなったので
-          //   次の走りが「縮んだ＝書き替えられた」と判定し、先頭から読み直し、
-          //   60KB で切ったため ★位置が 92,382 → 59,969 へ戻り★、
-          //   ★既に入れた所をもう一度 入れました。★
-          //
-          //   ★推測して位置を作るのをやめます。位置=0 なら 0 から読み直します。★
-          //   同じ中身は上の門（sameContentExists）が止めるので、二重には入りません。
-          // ★位置までの紙が、いまも同じかを照らす★（長さでは書き替えが見えない）
-          let sameUpToCursor = true;
-          if (cursor > 0) {
-            const le = lastEventOf.get(t.path) as { content: string } | undefined;
-            if (le?.content && !le.content.endsWith(MARKER)) {
-              const len = Buffer.byteLength(le.content, "utf8");
-              const tail = raw
-                .subarray(Math.max(0, cursor - len), Math.min(cursor, totalBytes))
-                .toString("utf8");
-              sameUpToCursor = tail === le.content;
+        //   ★なぜ★ 実測 2026-07-31 06:02 で根が出ました。
+        //     紙は ★新しいものを上に足す★ 形です（### 22:14 が22バイト目・### 09:23 が19,436バイト目）。
+        //     ところが取り込みは ★バイトの位置★ で「どこまで読んだか」を覚えていました
+        //     ＝ ★紙が下に伸びる前提★。上に足すたびに、後ろの位置が全部ずれます。
+        //
+        //   ★実害2つ（どちらも実測）★
+        //     (1) 18:20:34 位置が 100,149 → 59,971 へ戻った（ずれた位置で照合が失敗
+        //         → 「書き替えられた」→ 先頭から読み直し → 60KBで切る → 59,97x に落ちる）
+        //     (2) ★22:10 の「追記」も誤り★。位置100,149から読んだが、その中身は
+        //         実際には106,110にあった＝5,961バイトずれ。★新しい所ではなく紙の途中★。
+        //         私は「増分が紙より小さい」だけを見て「効いた」と報告しました。
+        //
+        //   ★直し方★ 位置という考え方をやめます。
+        //     紙を ### HH:MM の節に割り、★節ごとの指紋★ で「まだ入っていない節」だけ入れます。
+        //     ・上に足しても下に足しても、節の中身は変わらない → ずれません
+        //     ・実測 2026-07-30 の紙: 節22件・指紋の重複0件・最大16,624字
+        //       → ★60,000バイトで切る所にも当たりません★（ただし今日の紙1枚での実測）
+        //
+        //   ★捨てた仕掛け（消さずに書き残す）★
+        //     cursorOf / sameUpToCursor / rewritten / from / consumedTo。
+        //     どれも「位置」を前提にしたものです。位置をやめたので、全部 要らなくなりました。
+        //     ★門を足すのではなく、前提を1つ外すと、門がまとめて要らなくなる形でした。★
+        const text = raw.toString("utf8");
+        // 節に割る（### HH:MM を境目にする。最初の見出しより前は「頭」として1つの節に）
+        const SECTION_RE = /^### \d{1,2}:\d{2}.*$/gm;
+        const marks: number[] = [];
+        for (const m of text.matchAll(SECTION_RE)) marks.push(m.index!);
+        const pieces: { body: string; at: number }[] = [];
+        if (marks.length === 0) {
+          pieces.push({ body: text, at: 0 });
+        } else {
+          if (marks[0]! > 0) pieces.push({ body: text.slice(0, marks[0]!), at: 0 });
+          for (let i = 0; i < marks.length; i++) {
+            const a = marks[i]!;
+            const b = i + 1 < marks.length ? marks[i + 1]! : text.length;
+            pieces.push({ body: text.slice(a, b), at: a });
+          }
+        }
+
+        let addedHere = 0;
+        let batchMadeHere = false;
+        for (const piece of pieces) {
+          if (!piece.body.trim()) continue;
+          let content = piece.body;
+          let truncated = false;
+          const CONTENT_HARD_CAP_BYTES = 60000; // CHECK 65,536 に marker 余裕
+          if (Buffer.byteLength(content, "utf8") > CONTENT_HARD_CAP_BYTES) {
+            // ★節が大きすぎる場合の道★（今日の紙では0件だが、決めておく）
+            //   切った分は ★次の走りでは入りません★（節の指紋が変わらないので）。
+            //   ＝ ★切ったことを印で残し、人が見て割り直す★。黙って落とさないこと。
+            const budget = CONTENT_HARD_CAP_BYTES - Buffer.byteLength(MARKER, "utf8");
+            let lo = 0, hi = content.length;
+            while (lo < hi) {
+              const mid = Math.ceil((lo + hi + 1) / 2);
+              if (Buffer.byteLength(content.slice(0, mid), "utf8") <= budget) lo = mid;
+              else hi = mid - 1;
             }
+            content = content.slice(0, lo) + MARKER;
+            truncated = true;
           }
-
-          if (!sameUpToCursor) {
-            // ★書き替えられている★ — 長さが同じでも中身が違う（試験4で中身が落ちた形）
-            from = 0;
-            rewritten = true;
-          } else if (totalBytes > cursor) {
-            from = cursor; // ★増えた分だけ読む★
-          } else if (totalBytes < cursor) {
-            // ★縮んだ = 書き替えられた★ → 丸ごと入れ直す。
-            //   byte 数で見ているので、書き替えを ★見落とさない★。
-            //   （行数で見ると、書き替えても行数が同じなら気づけません）
-            from = 0;
-            rewritten = true;
-          } else {
-            continue; // 変わっていない
-          }
-        }
-
-        // ★2026-07-30 15:0x 追加: 位置が文字の真ん中なら 文字の頭まで戻す★
-        //   UTF-8 の続きの byte は 10xxxxxx。そこから読むと1文字が化けます。
-        //   化けた字は 3 byte になるので ★数えた長さが実際より増えます。★
-        //   （実測: 4 byte ずれ → 位置が紙より大きくなり「縮んだ」と誤判定）
-        //   ★戻す方向は「前」です。★ 後ろへ進めると1文字 落とします。
-        while (from > 0 && from < totalBytes && (raw[from]! & 0xc0) === 0x80) {
-          from -= 1;
-        }
-
-        let content = raw.subarray(from).toString("utf8");
-        if (!content.trim()) continue;
-
-        // 巨大な INBOX は先頭だけ切って残りは truncation 印を末尾に。
-        // SQLite の CHECK (length(content) < 65536) は UTF-8 byte 数だが、
-        // JavaScript の content.length は UTF-16 code unit 数 (chars)。日本語 3
-        // bytes/char で 60000 chars = 最大 180,000 bytes になり CHECK 発火 →
-        // e76c116 の silent skip 経路 (giveUps 記録) に落ちる。byte 数で判定し、
-        // binary search で truncate 位置を精密決定して情報損失を最小化する。
-        const CONTENT_HARD_CAP_BYTES = 60000; // CHECK 65,536 に marker 余裕
-        let truncated = false;
-        // ★実際に紙から読んだ所までの byte 位置★（切ったときは 切った所まで）
-        let consumedTo = from + Buffer.byteLength(content, "utf8");
-        if (Buffer.byteLength(content, "utf8") > CONTENT_HARD_CAP_BYTES) {
-          const budget = CONTENT_HARD_CAP_BYTES - Buffer.byteLength(MARKER, "utf8");
-          let lo = 0, hi = content.length;
-          while (lo < hi) {
-            const mid = Math.ceil((lo + hi + 1) / 2);
-            if (Buffer.byteLength(content.slice(0, mid), "utf8") <= budget) {
-              lo = mid;
-            } else {
-              hi = mid - 1;
-            }
-          }
-          const kept = content.slice(0, lo);
-          // ★切った残りを捨てない★ — 位置を「切った所」までにしておくと、
-          //   次に走ったときに残りが続きから入ります。
-          //   以前は 60KB を超えた分が ★永久に入らなかった★（切った印だけ残る）。
-          consumedTo = from + Buffer.byteLength(kept, "utf8");
-          content = kept + MARKER;
-          truncated = true;
-        }
-
         // ★いちばん後ろの門★ — 位置の計算が間違っていても ここで止まる
         if (sameContentExists.get(t.path, contentHash(content))) continue;
 
@@ -276,29 +243,31 @@ async function main() {
           content,
           occurred_at: t.mtime,
           source_path: t.path,
-          source_line: consumedTo, // ★どこまで読んだか（byte）★
+          // ★節が いま紙のどこから始まるか★（読み終わりの位置ではありません）
+          //   これは ★記録した時点の位置★ です。あとで上に足されればずれます。
+          //   ★ずれても構いません。★ 入れる／入れないの判定は 指紋でやっています。
+          //   位置は「その時どこにあったか」の覚え書きで、二度と判定に使いません。
+          source_line: piece.at,
         });
 
-        // events が UNIQUE で衝突 (同じ位置・同じ中身が既に append 済み) なら
-        // dreaming_batches も触らずに次へ
+        // events が UNIQUE で衝突（同じ節が既に入っている）なら 次へ
         if (evId === null) continue;
+        addedHere += 1;
 
-        if (prev) {
-          // ★行を作り直さない★ — UNIQUE (batch_date, classifier, projection) が
-          //   あるので INSERT すると失敗します。既にある行を数え上げます。
+        // ★2026-07-31 07:20 実測で見つけた不具合★
+        //   prev は 節の繰り返しの ★外★ で1回しか見ていませんでした。
+        //   1つ目の節で束を作った後、2つ目の節でも「束が無い」と思って
+        //   ★もう一度 束を作りに行き、UNIQUE で落ちて 黙って飲み込まれていました。★
+        //   （出来事は入るが 束の数が合わず、知らせも出ない＝★静かに壊れる★）
+        //   → 一度 作ったら、その後は数え上げる側へ回します。
+        if (prev || batchMadeHere) {
           bumpBatch.run(
-            rewritten
-              ? "re-ingested whole file (shrunk = rewritten)"
-              : truncated
-                ? "appended (truncated; rest continues next run)"
-                : "appended",
+            truncated
+              ? "section added (truncated; needs manual split)"
+              : "section added",
             prev.id,
           );
-          // ★数える所を分ける★ — 追記と 入れ直しは 別の出来事です。
-          //   まとめて数えると、出す文が ★起きたことと違う★ ものになります。
-          //   実測 2026-07-30: 縮んだ紙を入れ直したのに「増えた分を追記」と出ました。
-          if (rewritten) rewrote += 1;
-          else appended += 1;
+          appended += 1;
         } else {
           insertBatch.run(
             t.date,
@@ -316,6 +285,13 @@ async function main() {
             truncated ? "truncated by nenrin-dream" : null,
           );
           ingested += 1;
+          batchMadeHere = true; // ★以降の節は 数え上げる側へ★
+          prev = existsBatch.get(
+            t.date,
+            CLASSIFIER_VERSION,
+            PROJECTION_VERSION,
+          ) as { id: number } | undefined;
+        }
         }
       }
 
@@ -328,8 +304,10 @@ async function main() {
         if (ingested > 0) parts.push(`${ingested} 日分を新しく取り込みました`);
         // ★追記した分も出す★ — 出さないと「静かなのは何も無かったから」と読めます。
         //   今日 その読み方で、入っていない状態を「入っている」と思い込みました。
-        if (appended > 0) parts.push(`${appended} 日分の増えた分を追記しました`);
-        if (rewrote > 0) parts.push(`${rewrote} 日分は書き替えられていたので入れ直しました`);
+        if (appended > 0) parts.push(`${appended} 件の新しい節を入れました`);
+        // ★2026-07-31: 「入れ直し」は無くなりました（位置をやめたので、書き替えの判定が要らない）★
+        //   数え自体は残します。0 のままなら出ません。★出なくなったことに気づけるように残す。★
+        if (rewrote > 0) parts.push(`${rewrote} 日分は入れ直しました（本来もう出ないはずの数です）`);
         process.stdout.write(
           `🌳 [nenrin dream] ${parts.join(" / ")} (LLM 分類は次段の実装で).`,
         );

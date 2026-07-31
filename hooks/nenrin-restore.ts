@@ -16,7 +16,8 @@
  *   → v2 を入れただけで何も書いていないプロジェクトには一切影響しない。
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { readHookInput, recordGiveUp } from "./lib/hookio.ts";
 import { readLatestLocation, readLatestLocationAnyDay } from "./lib/inbox.ts";
 import { inboxPath, today } from "./lib/paths.ts";
@@ -99,6 +100,21 @@ async function main() {
     const parts: string[] = [];
 
     if (mode === "compact") {
+      // v4 M2: 圧縮直後は memory 見直しを促す短 reminder を先頭に置く。
+      // 圧縮で MCP tool の存在感まで薄れがちなので、まず存在を思い出させる。
+      parts.push(
+        `🌳 [nenrin / M2 圧縮直後] memory 見直し。` +
+          `話題に応じて nenrin.recall_by_topic / nenrin.recall_by_label / ` +
+          `nenrin.recall_by_frequency で pull し直してください。\n`,
+      );
+
+      // v4 M2: 圧縮で判断基準が要約されて薄れるので CLAUDE.md 本体を再 inject。
+      // 3,000 字 hard cap で truncate (context 膨張を抑える)。
+      const claudeMd = extractClaudeMd(cwd);
+      if (claudeMd) {
+        parts.push(`🌳 [nenrin / M2 CLAUDE.md 再 inject]\n\n${claudeMd}\n`);
+      }
+
       // 圧縮直後。今日の分だけを見る。今日まだ何も書いていなければスキップ。
       const block = readLatestLocation(inboxPath(cwd, today()));
       if (block) {
@@ -128,6 +144,37 @@ async function main() {
   } catch {
     recordGiveUp("restore: 例外");
   }
+}
+
+/**
+ * v4 M2: CLAUDE.md 本体を抜き出す。cwd/CLAUDE.md → cwd/.claude/CLAUDE.md の順で探索。
+ *
+ * 親を辿らない (v1 の PERSONA ANCHOR 探索と同じ規律・人格の越境汚染を防ぐ)。
+ * 3,000 字 hard cap で truncate: context 膨張を抑えつつ 判断基準の再固定に足りる長さ。
+ * ファイルが無ければ null (呼び出し側で skip)。
+ */
+const CLAUDE_MD_MAX_CHARS = 3000;
+
+function extractClaudeMd(cwd: string): string | null {
+  const candidates = [join(cwd, "CLAUDE.md"), join(cwd, ".claude", "CLAUDE.md")];
+  for (const path of candidates) {
+    try {
+      if (!existsSync(path)) continue;
+      const text = readFileSync(path, "utf8");
+      if (!text.trim()) continue;
+      if (text.length > CLAUDE_MD_MAX_CHARS) {
+        return (
+          text.slice(0, CLAUDE_MD_MAX_CHARS) +
+          `\n\n... (以下 ${text.length - CLAUDE_MD_MAX_CHARS} 字を truncate。` +
+          `全文は ${path} を Read してください)`
+        );
+      }
+      return text;
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 main();

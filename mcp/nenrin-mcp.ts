@@ -162,6 +162,26 @@ const TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: "nenrin.dream_open_batch",
+    description:
+      "今日の日付で、書き込み用の batch を1つ 開ける (status='partial')。" +
+      "compact を待たずに『思いついたときに1件 刻む』ための口。" +
+      "返った batch_id を nenrin.dream_commit に渡す。" +
+      "⚠️ 開けたら必ず commit すること (開けたまま放置すると partial が残り続ける)。" +
+      "⚠️ この batch に events は入っていない (inbox の取り込みではないため)。" +
+      "note に「なぜ開けたか」を必ず書く。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        note: {
+          type: "string",
+          description: "なぜこの batch を開けたか (記録に残る・後から理由が追える)",
+        },
+      },
+      required: ["note"],
+    },
+  },
+  {
     name: "nenrin.dream_partial_batches",
     description:
       "Dreaming の processing 待ち (status='partial') な batch 一覧。あなたが会話ターン内で classify → nenrin.dream_commit するのが next step。",
@@ -696,6 +716,86 @@ async function toolRecallByLabel(
   }
 }
 
+/**
+ * 書き込み用の batch を1つ 開ける。
+ *
+ * 🔴 なぜ足したか (2026-07-30・代表の指示)
+ *   代表「プログラム修正して良いし、私の提案では compact n回数ごとに作成してもよいのでは？」
+ *   その前に困っていたのは回数ではなく ★自分から1つ 開けられないこと★ だった。
+ *   剪定した年輪18本を DB へ移そうとして、その日の batch が既に done で入らなかった。
+ *
+ * 設計の理由（触らなかったものを書いておく）
+ *   ・既存の hook / dream_commit には★1文字も触っていない★。純粋な追加。
+ *   ・UNIQUE (batch_date, classifier_version, projection_version) を避けるため
+ *     batch_date に時刻の印を付ける (例 "2026-07-30/manual-1240")。
+ *     ★version は変えない★ — 変えると、後から version で絞る仕組みが出来たときに
+ *     この batch の記憶だけが外れる。日付の方は表示と並べ替えにしか使われていない (実測)。
+ *   ・status='partial' で開ける → 既存の dream_commit がそのまま使える (改造不要)。
+ *   ・events は 0件。inbox の取り込みではないので、dream_get_batch を通す必要が無い。
+ */
+async function toolDreamOpenBatch(
+  cwd: string,
+  args: { note: string },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const now = Date.now();
+    const jst = new Date(now + 9 * 3600 * 1000);
+    const ymd = jst.toISOString().slice(0, 10);
+    const hm =
+      String(jst.getUTCHours()).padStart(2, "0") +
+      String(jst.getUTCMinutes()).padStart(2, "0");
+    const batchDate = `${ymd}/manual-${hm}`;
+    const promptHash = contentHash(`nenrin-open-batch:${batchDate}:${args.note}`);
+
+    const existing = db
+      .prepare(
+        `SELECT id, status FROM dreaming_batches
+         WHERE batch_date = ? AND classifier_version = ? AND projection_version = ?`,
+      )
+      .get(batchDate, CLASSIFIER_VERSION, PROJECTION_VERSION) as
+      | { id: number; status: string }
+      | undefined;
+    if (existing) {
+      return {
+        batch_id: existing.id,
+        batch_date: batchDate,
+        status: existing.status,
+        reused: true,
+        note: "同じ分に既に開けてあります。status が partial ならそのまま commit できます",
+      };
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO dreaming_batches
+           (batch_date, started_at, ended_at, events_processed, memories_generated,
+            classifier_version, projection_version, model_id, prompt_hash,
+            input_tokens, output_tokens, status, notes)
+         VALUES (?, ?, NULL, 0, 0, ?, ?, 'manual-open', ?, NULL, NULL, 'partial', ?)`,
+      )
+      .run(
+        batchDate,
+        now,
+        CLASSIFIER_VERSION,
+        PROJECTION_VERSION,
+        promptHash,
+        args.note,
+      );
+
+    return {
+      batch_id: Number(info.lastInsertRowid),
+      batch_date: batchDate,
+      status: "partial",
+      reused: false,
+      warning:
+        "開けたまま放置すると partial が残り続けます。この会話のうちに commit してください",
+    };
+  } finally {
+    db.close();
+  }
+}
+
 async function toolDreamPartialBatches(cwd: string): Promise<unknown> {
   const db = await openDB(cwd);
   try {
@@ -1058,6 +1158,10 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
             hits = Array.isArray((payload as { hits?: unknown[] }).hits)
               ? (payload as { hits: unknown[] }).hits.length
               : 0;
+            break;
+          case "nenrin.dream_open_batch":
+            payload = await toolDreamOpenBatch(cwd, args as { note: string });
+            hits = (payload as { batch_id?: number }).batch_id ? 1 : 0;
             break;
           case "nenrin.dream_partial_batches":
             payload = await toolDreamPartialBatches(cwd);

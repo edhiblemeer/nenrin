@@ -42,6 +42,12 @@ export type SessionState = {
    */
   lastReadOffset?: number;
   lastAccumulatedChars?: number;
+  /** v4 M1: 初回 UserPromptSubmit で auto-load 済み flag */
+  firstPromptDone?: boolean;
+  /** v4 M3: session 内 累計 turn 数 */
+  turnCount?: number;
+  /** v4 M3: 最後に turn reminder を出した turn 番号 */
+  lastTurnReminderTurn?: number;
 };
 
 export type NenrinState = {

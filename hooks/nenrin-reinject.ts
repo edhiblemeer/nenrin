@@ -26,6 +26,7 @@ import { join } from "node:path";
 import { readHookInput, loadState, saveState, sessionOf } from "./lib/hookio.ts";
 import { estimateTokens } from "./lib/tokens.ts";
 import { today } from "./lib/paths.ts";
+import { openDB, dbPath } from "./lib/db.ts";
 
 const REINJECT_TOKENS = parseInt(process.env.NENRIN_REINJECT_TOKENS ?? "60000", 10);
 
@@ -43,6 +44,13 @@ const CHECKPOINT_FALLBACK = parseInt(process.env.NENRIN_CHECKPOINT_TOKENS ?? "25
 const CHECKPOINTS_PER_CYCLE = parseInt(process.env.NENRIN_CHECKPOINTS_PER_CYCLE ?? "3", 10);
 /** 促しすぎを防ぐ下限。 */
 const CHECKPOINT_FLOOR = 60000;
+
+/** v4 M3: 何 turn ごとに memory 見直し reminder を出すか。env で調整可。 */
+const TURN_REMINDER_INTERVAL = parseInt(process.env.NENRIN_TURN_REMINDER ?? "80", 10);
+/** v4 M1: 初回 auto-load で 頻度上位 何件 pull するか。 */
+const M1_TOP_FREQ = 10;
+/** v4 M1: 初回 auto-load で 併せて pull する label 名。 */
+const M1_LABELS = ["permanent", "decision"] as const;
 
 /**
  * 現在地を書かせる間隔を決める。
@@ -114,6 +122,125 @@ function checkpointPrompt(threshold: number): string {
   );
 }
 
+/**
+ * v4 M1: 初回 UserPromptSubmit で 頻度 top-N + permanent/decision label の
+ * memory を DB から pull して format string で返す。
+ *
+ * DB が無い project では null を返し、呼び出し側で skip する。
+ * top_n=10 cap + 1 session に 1 回のみ (firstPromptDone flag) で context 圧迫を抑える。
+ */
+async function firstPromptAutoLoad(cwd: string): Promise<string | null> {
+  try {
+    if (!existsSync(dbPath(cwd))) return null;
+    const db = await openDB(cwd);
+    try {
+      const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+
+      // 頻度 top-10 (7d window)
+      const freqRows = db
+        .prepare(
+          `SELECT memory_uuid, memory_type, content, importance_level,
+                  occurred_at, frequency_count
+             FROM memories
+             WHERE is_superseded = 0
+               AND updated_at >= ?
+             ORDER BY frequency_count DESC, occurred_at DESC
+             LIMIT ?`,
+        )
+        .all(sevenDaysAgo, M1_TOP_FREQ) as Array<{
+        memory_uuid: string;
+        memory_type: string;
+        content: string;
+        importance_level: string;
+        occurred_at: number;
+        frequency_count: number;
+      }>;
+
+      // permanent + decision label
+      const labelRows = db
+        .prepare(
+          `SELECT DISTINCT m.memory_uuid, m.memory_type, m.content,
+                  m.importance_level, m.occurred_at
+             FROM memories m
+             JOIN memory_labels ml ON ml.memory_uuid = m.memory_uuid
+             JOIN labels l ON l.id = ml.label_id
+             WHERE l.name IN (?, ?)
+               AND m.is_superseded = 0
+             ORDER BY m.occurred_at DESC
+             LIMIT ?`,
+        )
+        .all(M1_LABELS[0], M1_LABELS[1], M1_TOP_FREQ) as Array<{
+        memory_uuid: string;
+        memory_type: string;
+        content: string;
+        importance_level: string;
+        occurred_at: number;
+      }>;
+
+      if (!freqRows.length && !labelRows.length) return null;
+
+      const fmtDate = (ts: number): string => {
+        const d = new Date(ts);
+        const p = (n: number) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+      };
+
+      const parts: string[] = [
+        `🌳 [nenrin / M1 初回 auto-load] session 起動直後の judgment 基盤として、` +
+          `頻度上位 memory と permanent/decision label memory を注入します。` +
+          `詳細は nenrin.get_event_detail / nenrin.recall_by_frequency で pull 可。`,
+      ];
+
+      if (freqRows.length) {
+        parts.push(
+          `\n**頻度 top-${freqRows.length} (7日 window)**:\n` +
+            freqRows
+              .map(
+                (r) =>
+                  `- [${r.memory_type}/${r.importance_level}] freq=${r.frequency_count} ` +
+                  `${r.content} (${fmtDate(r.occurred_at)})`,
+              )
+              .join("\n"),
+        );
+      }
+
+      if (labelRows.length) {
+        parts.push(
+          `\n**permanent / decision label (最新 ${labelRows.length} 件)**:\n` +
+            labelRows
+              .map(
+                (r) =>
+                  `- [${r.memory_type}/${r.importance_level}] ` +
+                  `${r.content} (${fmtDate(r.occurred_at)})`,
+              )
+              .join("\n"),
+        );
+      }
+
+      return parts.join("\n") + "\n";
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * v4 M3: N turn 経過ごとに memory 見直しを促す短 reminder。
+ *
+ * 長 session で MCP tool の存在自体を忘れる pain を軽減する。
+ * turn 数だけで発火するので、DB や外部状態には依存しない。
+ */
+function turnReminderPrompt(turn: number): string {
+  return (
+    `🌳 [nenrin / M3 ${turn} turn 経過] ` +
+    `long session で memory tool の存在が薄れがちです。` +
+    `直近の話題に応じて nenrin.recall_by_topic / nenrin.recall_by_label / ` +
+    `nenrin.recall_by_frequency を呼び、必要な judgment 基盤を pull し直してください。\n`
+  );
+}
+
 async function main() {
   try {
     const { session_id, transcript_path, cwd } = await readHookInput();
@@ -168,6 +295,20 @@ async function main() {
         // アンカー未導入。基準だけ進めて、以後も静かにしておく。
         s.lastInjectTokens = tokens;
       }
+    }
+
+    // v4 M1: 初回 UserPromptSubmit で 頻度 top-10 + permanent/decision を auto-load
+    if (!s.firstPromptDone) {
+      const loaded = await firstPromptAutoLoad(cwd);
+      if (loaded) out.push(loaded);
+      s.firstPromptDone = true;
+    }
+
+    // v4 M3: N turn ごとに memory 見直し reminder
+    s.turnCount = (s.turnCount ?? 0) + 1;
+    if (s.turnCount - (s.lastTurnReminderTurn ?? 0) >= TURN_REMINDER_INTERVAL) {
+      s.lastTurnReminderTurn = s.turnCount;
+      out.push(turnReminderPrompt(s.turnCount));
     }
 
     if (out.length) {

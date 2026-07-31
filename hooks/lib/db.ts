@@ -50,6 +50,7 @@ async function loadDatabaseCtor(): Promise<new (path: string) => DB> {
 export const CLASSIFIER_VERSION = "v3.0";
 export const PROJECTION_VERSION = "v3.0";
 export const MODEL_ID_DEFAULT = "claude-code-hook";
+export const NENRIN_SCHEMA_VERSION = 4;
 
 export function dbDir(cwd: string): string {
   return join(cwd, ".nenrin");
@@ -87,6 +88,7 @@ export async function openDB(cwd: string): Promise<DB> {
     const db = new Database(path);
     initPragmas(db);
     initSchema(db);
+    migrateSchema(db);
     return db;
   } catch (e: unknown) {
     const msg = String((e as Error)?.message ?? e);
@@ -101,6 +103,7 @@ export async function openDB(cwd: string): Promise<DB> {
       const db = new Database(path);
       initPragmas(db);
       initSchema(db);
+      migrateSchema(db);
       return db;
     }
     throw e;
@@ -124,6 +127,127 @@ function initSchema(db: DB): void {
     throw new Error(
       `nenrin: cannot load schema.sql from ${path}: ${(e as Error).message}`,
     );
+  }
+}
+
+/** table に該当 column が存在するか (idempotent migration 用)。 */
+function hasColumn(db: DB, table: string, column: string): boolean {
+  // NOTE: table 名は呼出側で literal のみ許可 ("events" / "memories")。SQL injection なし。
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return rows.some((r) => r.name === column);
+}
+
+/**
+ * v4 migration: events / memories に summary/detail/topic を追加、
+ * memories に frequency_count を追加、memories_fts を 1-column → 3-column に rebuild。
+ *
+ * Safe cutover:
+ *   - PRAGMA user_version で判定 → 済み (>=4) なら no-op
+ *   - transaction 完結 (失敗時 ROLLBACK で user_version 据置 → 次回再試行)
+ *   - events は append-only trigger 有り → 一時 DROP → back-fill → 再 CREATE
+ *   - memories_fts は旧 1-column を DROP → 新 3-column を CREATE → 既存行を INSERT で rebuild
+ *
+ * 既に施工済み: hasColumn / PRAGMA user_version の 2 段で idempotent。
+ */
+function migrateSchema(db: DB): void {
+  const row = db.prepare(`PRAGMA user_version`).get() as
+    | { user_version: number }
+    | undefined;
+  const current = row?.user_version ?? 0;
+  if (current >= NENRIN_SCHEMA_VERSION) return;
+
+  db.exec("BEGIN");
+  try {
+    // ────────────────────────────────────────────
+    // 1. events: summary / detail / topic 追加 + back-fill
+    // ────────────────────────────────────────────
+    if (!hasColumn(db, "events", "summary")) {
+      // events は append-only trigger が UPDATE を弾く → 一時 DROP して back-fill 後に再 CREATE
+      db.exec(`DROP TRIGGER IF EXISTS events_no_update`);
+      db.exec(`ALTER TABLE events ADD COLUMN summary TEXT`);
+      db.exec(`ALTER TABLE events ADD COLUMN detail  TEXT`);
+      db.exec(`ALTER TABLE events ADD COLUMN topic   TEXT`);
+      db.exec(
+        `UPDATE events SET summary = substr(content, 1, 100), detail = content WHERE summary IS NULL`,
+      );
+      db.exec(
+        `CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+           BEGIN SELECT RAISE(ABORT, 'events is append-only'); END`,
+      );
+    }
+
+    // ────────────────────────────────────────────
+    // 2. memories: summary / detail / topic / frequency_count 追加 + back-fill
+    // ────────────────────────────────────────────
+    if (!hasColumn(db, "memories", "summary")) {
+      db.exec(`ALTER TABLE memories ADD COLUMN summary TEXT`);
+      db.exec(`ALTER TABLE memories ADD COLUMN detail  TEXT`);
+      db.exec(`ALTER TABLE memories ADD COLUMN topic   TEXT`);
+    }
+    if (!hasColumn(db, "memories", "frequency_count")) {
+      db.exec(
+        `ALTER TABLE memories ADD COLUMN frequency_count INTEGER NOT NULL DEFAULT 0`,
+      );
+    }
+    db.exec(
+      `UPDATE memories SET summary = substr(content, 1, 100), detail = content WHERE summary IS NULL`,
+    );
+
+    // ────────────────────────────────────────────
+    // 3. FTS5 rebuild: 旧 1-column (content) → 新 3-column (summary/detail/topic)
+    //    external content mode なので sync trigger 3 本も差し替え
+    // ────────────────────────────────────────────
+    db.exec(`DROP TRIGGER IF EXISTS memories_fts_ai`);
+    db.exec(`DROP TRIGGER IF EXISTS memories_fts_ad`);
+    db.exec(`DROP TRIGGER IF EXISTS memories_fts_au`);
+    db.exec(`DROP TABLE IF EXISTS memories_fts`);
+
+    db.exec(`
+      CREATE VIRTUAL TABLE memories_fts USING fts5(
+        summary, detail, topic,
+        content='memories', content_rowid='rowid',
+        tokenize='trigram'
+      )
+    `);
+    db.exec(`
+      CREATE TRIGGER memories_fts_ai AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, summary, detail, topic)
+          VALUES (new.rowid, new.summary, new.detail, new.topic);
+      END
+    `);
+    db.exec(`
+      CREATE TRIGGER memories_fts_ad AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, summary, detail, topic)
+          VALUES('delete', old.rowid, old.summary, old.detail, old.topic);
+      END
+    `);
+    db.exec(`
+      CREATE TRIGGER memories_fts_au AFTER UPDATE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, summary, detail, topic)
+          VALUES('delete', old.rowid, old.summary, old.detail, old.topic);
+        INSERT INTO memories_fts(rowid, summary, detail, topic)
+          VALUES (new.rowid, new.summary, new.detail, new.topic);
+      END
+    `);
+
+    // 既存 memories を 新 FTS index に流し込む
+    db.exec(`
+      INSERT INTO memories_fts(rowid, summary, detail, topic)
+        SELECT rowid, summary, detail, topic FROM memories
+    `);
+
+    // ────────────────────────────────────────────
+    // 4. Mark schema version
+    // ────────────────────────────────────────────
+    db.exec(`PRAGMA user_version = ${NENRIN_SCHEMA_VERSION}`);
+    db.exec("COMMIT");
+  } catch (e) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ROLLBACK すら失敗したら仕方ない。user_version は据置される。 */
+    }
+    throw e;
   }
 }
 

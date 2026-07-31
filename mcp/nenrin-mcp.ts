@@ -137,12 +137,17 @@ const TOOL_SPECS: ToolSpec[] = [
   {
     name: "nenrin.recall_by_topic",
     description:
-      "topic で絞る (前方一致許可、大小無視)。「P/L」で「P/L 6月」も引ける。",
+      "topic で絞る (前方一致許可、大小無視)。v4: memories.topic (inline 列) と topics 表 の両方を UNION 検索。「P/L」で「P/L 6月」も引ける。",
     inputSchema: {
       type: "object",
       properties: {
         topic: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 10 },
+        include_detail: {
+          type: "boolean",
+          default: false,
+          description: "true で detail (無制限本文) も返す。default は summary のみ (context 節約)。",
+        },
       },
       required: ["topic"],
     },
@@ -150,15 +155,67 @@ const TOOL_SPECS: ToolSpec[] = [
   {
     name: "nenrin.recall_by_label",
     description:
-      "importance_labels (decision / unresolved / failure 等) or 年輪 label (root/trunk/branch/leaf) でフィルタ。category を指定すれば同名の別種は除外できる。",
+      "importance_labels (decision / unresolved / failure 等) or 年輪 label (root/trunk/branch/leaf) or v4 サブ label (feedback:* / project:*) でフィルタ。labels[] + op ('AND'|'OR') で複合検索。label (単一 string) は backward compat。",
     inputSchema: {
       type: "object",
       properties: {
-        label: { type: "string" },
+        label: {
+          type: "string",
+          description: "backward compat: 単一 label。labels[] を使う方が推奨。",
+        },
+        labels: {
+          type: "array",
+          items: { type: "string" },
+          description: "複数指定可。op と併用。",
+        },
+        op: {
+          type: "string",
+          enum: ["AND", "OR"],
+          default: "OR",
+          description: "labels[] 複数時の AND/OR。",
+        },
         category: { type: "string", enum: ["importance", "ring", "custom"] },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 10 },
+        include_detail: {
+          type: "boolean",
+          default: false,
+          description: "true で detail (無制限本文) も返す。default は summary のみ。",
+        },
       },
-      required: ["label"],
+    },
+  },
+  {
+    name: "nenrin.recall_by_frequency",
+    description:
+      "frequency_count 降順で memory を返す (よく参照される 判断基準・幹 layer 抽出用)。window で time 範囲を絞る (1d/7d/30d/all)。default は 7d top 10。frequency_count は dreaming 時に reasoning_trace 内 'references: <uuid>' で加算される。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        top_n: { type: "integer", minimum: 1, maximum: 100, default: 10 },
+        window: {
+          type: "string",
+          enum: ["1d", "7d", "30d", "all"],
+          default: "7d",
+          description: "occurred_at の時間窓。all は制限なし。",
+        },
+        include_detail: {
+          type: "boolean",
+          default: false,
+          description: "true で detail (無制限本文) も返す。default は summary のみ。",
+        },
+      },
+    },
+  },
+  {
+    name: "nenrin.get_event_detail",
+    description:
+      "events 1 件の detail (無制限 content 本体) を返す。summary で拾った event の 全文取得用。inbox_snapshot / compact_boundary 等 巨大 event の on-demand 詳細取得に使う。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        event_id: { type: "integer", minimum: 1 },
+      },
+      required: ["event_id"],
     },
   },
   {
@@ -197,6 +254,19 @@ const TOOL_SPECS: ToolSpec[] = [
                 enum: ["fact", "episode", "decision", "rule"],
               },
               content: { type: "string" },
+              summary: {
+                type: "string",
+                maxLength: 100,
+                description: "v4: 100 字以内の 1 行要約。省略時は content の頭 100 字に fallback。",
+              },
+              detail: {
+                type: "string",
+                description: "v4: 無制限。省略時は content と同一に fallback。",
+              },
+              topic: {
+                type: "string",
+                description: "v4: 1 keyword (日本語)。話題の主軸。recall_by_topic の inline 検索対象。",
+              },
               importance_level: {
                 type: "string",
                 enum: ["critical", "high", "normal", "low"],
@@ -640,24 +710,77 @@ async function toolRecallByEntity(
   }
 }
 
+/**
+ * v4 column detect helper: memories 表に v4 追加列 (summary / topic / frequency_count)
+ * があるかを PRAGMA table_info で確認。P2 migration 未走行 DB (v3 混在) との backward compat 用。
+ */
+function memoriesHasV4(
+  db: ReturnType<typeof openDB> extends Promise<infer T> ? T : never,
+): { summary: boolean; topic: boolean; frequency: boolean } {
+  const cols = db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>;
+  const names = new Set(cols.map((c) => c.name));
+  return {
+    summary: names.has("summary"),
+    topic: names.has("topic"),
+    frequency: names.has("frequency_count"),
+  };
+}
+
+function eventsHasV4Detail(
+  db: ReturnType<typeof openDB> extends Promise<infer T> ? T : never,
+): boolean {
+  const cols = db.prepare(`PRAGMA table_info(events)`).all() as Array<{ name: string }>;
+  return cols.some((c) => c.name === "detail");
+}
+
 async function toolRecallByTopic(
   cwd: string,
-  args: { topic: string; limit?: number },
+  args: { topic: string; limit?: number; include_detail?: boolean },
 ): Promise<unknown> {
   const limit = Math.max(1, Math.min(100, args.limit ?? 10));
+  const includeDetail = args.include_detail ?? false;
   const db = await openDB(cwd);
   try {
-    const rows = db
-      .prepare(
-        `SELECT DISTINCT m.memory_uuid, m.memory_type, m.content, m.importance_level,
-                m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded, tp.topic
-         FROM memories m
-         JOIN topics tp ON tp.memory_uuid = m.memory_uuid
-         WHERE tp.topic LIKE ? COLLATE NOCASE
-         ORDER BY m.occurred_at DESC
-         LIMIT ?`,
-      )
-      .all(`${args.topic}%`, limit);
+    const v4 = memoriesHasV4(db);
+    const pattern = `${args.topic}%`;
+
+    // v4 追加列があるかで SELECT 列と WHERE 句を切り替え (backward compat)
+    const baseCols = `m.memory_uuid, m.memory_type, m.content, m.importance_level,
+                      m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded`;
+    const v4Cols =
+      (v4.summary ? ", m.summary" : "") +
+      (v4.topic ? ", m.topic" : "") +
+      (v4.frequency ? ", m.frequency_count" : "") +
+      (includeDetail && v4.summary ? ", m.detail" : "");
+
+    let rows: unknown[];
+    if (v4.topic) {
+      // v4: inline topic 列 と topics 表 の両方で match (UNION 相当を 1 query で)
+      rows = db
+        .prepare(
+          `SELECT DISTINCT ${baseCols}${v4Cols}
+           FROM memories m
+           WHERE m.topic LIKE ? COLLATE NOCASE
+              OR m.memory_uuid IN (
+                   SELECT memory_uuid FROM topics WHERE topic LIKE ? COLLATE NOCASE
+                 )
+           ORDER BY m.occurred_at DESC
+           LIMIT ?`,
+        )
+        .all(pattern, pattern, limit);
+    } else {
+      // v3 fallback: topics 表のみ
+      rows = db
+        .prepare(
+          `SELECT DISTINCT ${baseCols}${v4Cols}, tp.topic
+           FROM memories m
+           JOIN topics tp ON tp.memory_uuid = m.memory_uuid
+           WHERE tp.topic LIKE ? COLLATE NOCASE
+           ORDER BY m.occurred_at DESC
+           LIMIT ?`,
+        )
+        .all(pattern, limit);
+    }
     return { hits: rows };
   } finally {
     db.close();
@@ -666,31 +789,141 @@ async function toolRecallByTopic(
 
 async function toolRecallByLabel(
   cwd: string,
-  args: { label: string; category?: string; limit?: number },
+  args: {
+    label?: string;
+    labels?: string[];
+    op?: "AND" | "OR";
+    category?: string;
+    limit?: number;
+    include_detail?: boolean;
+  },
 ): Promise<unknown> {
   const limit = Math.max(1, Math.min(100, args.limit ?? 10));
+  const includeDetail = args.include_detail ?? false;
+  const op = args.op ?? "OR";
+  // backward compat: label (single) と labels[] 両方受ける
+  const labelList: string[] =
+    args.labels && args.labels.length > 0
+      ? args.labels
+      : args.label
+        ? [args.label]
+        : [];
+  if (labelList.length === 0) {
+    return { error: "either 'label' or 'labels' must be provided" };
+  }
+
   const db = await openDB(cwd);
   try {
-    const sql = args.category
-      ? `SELECT DISTINCT m.memory_uuid, m.memory_type, m.content, m.importance_level,
-                m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded
-         FROM memories m
-         JOIN memory_labels ml ON ml.memory_uuid = m.memory_uuid
-         JOIN labels l ON l.id = ml.label_id
-         WHERE l.name = ? AND l.category = ?
-         ORDER BY m.occurred_at DESC LIMIT ?`
-      : `SELECT DISTINCT m.memory_uuid, m.memory_type, m.content, m.importance_level,
-                m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded
-         FROM memories m
-         JOIN memory_labels ml ON ml.memory_uuid = m.memory_uuid
-         JOIN labels l ON l.id = ml.label_id
-         WHERE l.name = ?
-         ORDER BY m.occurred_at DESC LIMIT ?`;
-    const stmt = db.prepare(sql);
-    const rows = args.category
-      ? stmt.all(args.label, args.category, limit)
-      : stmt.all(args.label, limit);
+    const v4 = memoriesHasV4(db);
+    const baseCols = `m.memory_uuid, m.memory_type, m.content, m.importance_level,
+                      m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded`;
+    const v4Cols =
+      (v4.summary ? ", m.summary" : "") +
+      (v4.topic ? ", m.topic" : "") +
+      (v4.frequency ? ", m.frequency_count" : "") +
+      (includeDetail && v4.summary ? ", m.detail" : "");
+
+    const placeholders = labelList.map(() => "?").join(",");
+    const categoryClause = args.category ? " AND l.category = ?" : "";
+    const params: unknown[] = [...labelList];
+    if (args.category) params.push(args.category);
+
+    let sql: string;
+    if (op === "AND" && labelList.length > 1) {
+      // AND: HAVING COUNT(DISTINCT l.name) = labels.length で全 label に hit した memory のみ
+      sql = `SELECT ${baseCols}${v4Cols}
+             FROM memories m
+             JOIN memory_labels ml ON ml.memory_uuid = m.memory_uuid
+             JOIN labels l ON l.id = ml.label_id
+             WHERE l.name IN (${placeholders})${categoryClause}
+             GROUP BY m.memory_uuid
+             HAVING COUNT(DISTINCT l.name) = ?
+             ORDER BY m.occurred_at DESC
+             LIMIT ?`;
+      params.push(labelList.length, limit);
+    } else {
+      // OR (or single label): DISTINCT
+      sql = `SELECT DISTINCT ${baseCols}${v4Cols}
+             FROM memories m
+             JOIN memory_labels ml ON ml.memory_uuid = m.memory_uuid
+             JOIN labels l ON l.id = ml.label_id
+             WHERE l.name IN (${placeholders})${categoryClause}
+             ORDER BY m.occurred_at DESC
+             LIMIT ?`;
+      params.push(limit);
+    }
+    const rows = db.prepare(sql).all(...params);
     return { hits: rows };
+  } finally {
+    db.close();
+  }
+}
+
+async function toolRecallByFrequency(
+  cwd: string,
+  args: {
+    top_n?: number;
+    window?: "1d" | "7d" | "30d" | "all";
+    include_detail?: boolean;
+  },
+): Promise<unknown> {
+  const topN = Math.max(1, Math.min(100, args.top_n ?? 10));
+  const window = args.window ?? "7d";
+  const includeDetail = args.include_detail ?? false;
+  const db = await openDB(cwd);
+  try {
+    const v4 = memoriesHasV4(db);
+    // v3 fallback: frequency_count が無ければ 0 fallback で occurred_at 順に返るだけ
+    const freqExpr = v4.frequency ? "m.frequency_count" : "0";
+    const baseCols = `m.memory_uuid, m.memory_type, m.content, m.importance_level,
+                      m.assigned_by, m.confidence, m.occurred_at, m.valid_to, m.is_superseded`;
+    const v4Cols =
+      (v4.summary ? ", m.summary" : "") +
+      (v4.topic ? ", m.topic" : "") +
+      `, ${freqExpr} as frequency_count` +
+      (includeDetail && v4.summary ? ", m.detail" : "");
+
+    const params: unknown[] = [];
+    let windowClause = "";
+    if (window !== "all") {
+      const days = window === "1d" ? 1 : window === "7d" ? 7 : 30;
+      windowClause = "WHERE m.occurred_at >= ?";
+      params.push(Date.now() - days * 86400_000);
+    }
+    params.push(topN);
+
+    const rows = db
+      .prepare(
+        `SELECT ${baseCols}${v4Cols}
+         FROM memories m
+         ${windowClause}
+         ORDER BY ${freqExpr} DESC, m.occurred_at DESC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return { hits: rows, window, top_n: topN };
+  } finally {
+    db.close();
+  }
+}
+
+async function toolGetEventDetail(
+  cwd: string,
+  args: { event_id: number },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const hasDetail = eventsHasV4Detail(db);
+    const sql = hasDetail
+      ? `SELECT id, event_type, content, summary, detail, topic,
+                occurred_at, source_path, source_line, transcript_path
+         FROM events WHERE id = ?`
+      : `SELECT id, event_type, content,
+                occurred_at, source_path, source_line, transcript_path
+         FROM events WHERE id = ?`;
+    const row = db.prepare(sql).get(args.event_id);
+    if (!row) return { error: `event_id ${args.event_id} not found` };
+    return { event: row };
   } finally {
     db.close();
   }
@@ -755,7 +988,16 @@ async function toolDreamGetBatch(
       batch,
       events,
       guidance:
-        "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。1 event から複数 memory も可。抽出できるものが無ければ memories:[] で commit してください (batch は done になります)。importance_labels は permanent/decision/commitment/preference/identity/project_state/deadline/unresolved/correction/failure/transient から複数選択可。entities は表記ゆれを raw_name に、寄せ先を canonical_name に。",
+        "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。\n" +
+        "\n" +
+        "★ v4 mandate (5 個):\n" +
+        "1. summary (100字 max) / detail (無制限) / topic (1 keyword 日本語) を必ず分離する。content は 従来互換で summary と同じでよい。summary は 1 行要約、detail は 全文、topic は 1 keyword 主軸。\n" +
+        "2. サブ label は feedback:<name> / project:<name> prefix で細分化 (importance_labels に含めれば未登録でも custom category で自動 register される)。例: 'feedback:no-idle-secretary' / 'project:pr-permanent-approval'。\n" +
+        "3. 既存 memory を参照する場合は reasoning_trace 内に 'references: <memory_uuid>' と書くと参照先 memory の frequency_count が +1 される (recall_by_frequency の 幹 layer 抽出に効く)。複数参照可。\n" +
+        "4. 1 turn = 1 memory を基本に turn 単位で分割する。inbox_snapshot を丸ごと 1 memory にせず turn 単位に切ってください。\n" +
+        "5. 抽出できない turn は skip (memories 配列に含めない)。全 turn 抽出不能なら memories:[] で commit → batch は done になります。\n" +
+        "\n" +
+        "従来通り: importance_labels は permanent/decision/commitment/preference/identity/project_state/deadline/unresolved/correction/failure/transient から複数選択可 (v4 サブ label 併記可)。entities は表記ゆれを raw_name に、寄せ先を canonical_name に。",
     };
   } finally {
     db.close();
@@ -765,6 +1007,9 @@ async function toolDreamGetBatch(
 type DreamMemoryInput = {
   memory_type: "fact" | "episode" | "decision" | "rule";
   content: string;
+  summary?: string;
+  detail?: string;
+  topic?: string;
   importance_level: "critical" | "high" | "normal" | "low";
   importance_labels?: string[];
   ring_label?: "root" | "trunk" | "branch" | "leaf" | "candidate" | "archived";
@@ -816,10 +1061,11 @@ async function toolDreamCommit(
     const insertMemory = db.prepare(
       `INSERT INTO memories (
          memory_uuid, batch_id, within_batch_seq, classifier_version, projection_version,
-         memory_type, content, importance_level, confidence, assigned_by, locked,
+         memory_type, content, summary, detail, topic, frequency_count,
+         importance_level, confidence, assigned_by, locked,
          occurred_at, valid_from, valid_to, is_superseded, supersedes,
          reasoning_trace, source_event_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'dreaming', 0, ?, NULL, NULL, 0, ?, ?, NULL, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'dreaming', 0, ?, NULL, NULL, 0, ?, ?, NULL, ?, ?)`,
     );
     const insertMemLabel = db.prepare(
       `INSERT OR IGNORE INTO memory_labels (memory_uuid, label_id, weight, assigned_by, reason, created_at)
@@ -840,10 +1086,23 @@ async function toolDreamCommit(
     const finishBatch = db.prepare(
       `UPDATE dreaming_batches SET status = 'done', ended_at = ?, memories_generated = ? WHERE id = ?`,
     );
+    // v4: サブ label 自動 INSERT (feedback:* / project:* prefix ある未知 label 用)
+    const insertSubLabel = db.prepare(
+      `INSERT OR IGNORE INTO labels (name, category, description) VALUES (?, 'custom', ?)`,
+    );
+    const lookupLabelByName = db.prepare(
+      `SELECT id, category FROM labels WHERE name = ?`,
+    );
+    // v4: references: <uuid> parse で参照先 memory の frequency_count++
+    const bumpFrequency = db.prepare(
+      `UPDATE memories SET frequency_count = frequency_count + 1 WHERE memory_uuid = ?`,
+    );
 
     const now = Date.now();
     let inserted = 0;
     let skipped_missing_label = 0;
+    let auto_registered_sublabels = 0;
+    let frequency_bumps = 0;
 
     // batch 単位のトランザクション
     db.exec("BEGIN");
@@ -855,6 +1114,11 @@ async function toolDreamCommit(
         );
         const occurred = m.occurred_at ?? batch.started_at;
 
+        // v4: summary / detail / topic は 未指定なら content から fallback 生成
+        const summary = m.summary ?? m.content.slice(0, 100);
+        const detail = m.detail ?? m.content;
+        const topic = m.topic ?? null;
+
         insertMemory.run(
           uuid,
           batch.id,
@@ -863,6 +1127,9 @@ async function toolDreamCommit(
           batch.projection_version,
           m.memory_type,
           m.content,
+          summary,
+          detail,
+          topic,
           m.importance_level,
           m.confidence ?? 1.0,
           occurred,
@@ -878,7 +1145,20 @@ async function toolDreamCommit(
           m.ring_label ?? "candidate",
         ];
         for (const nm of wantLabels) {
-          const lab = labelByName.get(nm);
+          let lab = labelByName.get(nm);
+          // v4: 未知 label が feedback:* / project:* prefix ある場合、
+          // custom category で auto register (name-spacing で label 表 汚染を制限)
+          if (!lab && /^(feedback|project):.+/.test(nm)) {
+            insertSubLabel.run(nm, "v4 auto sub-label");
+            const newRow = lookupLabelByName.get(nm) as
+              | { id: number; category: string }
+              | undefined;
+            if (newRow) {
+              lab = { id: newRow.id, category: newRow.category };
+              labelByName.set(nm, lab);
+              auto_registered_sublabels += 1;
+            }
+          }
           if (!lab) {
             skipped_missing_label += 1;
             continue;
@@ -904,6 +1184,24 @@ async function toolDreamCommit(
         }
 
         inserted += 1;
+
+        // v4: reasoning_trace 内の `references: <uuid>` を parse して
+        // 参照先 memory の frequency_count を +1 (幹 layer の recall_by_frequency 効かせ)
+        if (m.reasoning_trace) {
+          const refPattern = /references:\s*([a-f0-9]{8,64})/gi;
+          const seen = new Set<string>();
+          let match: RegExpExecArray | null;
+          while ((match = refPattern.exec(m.reasoning_trace)) !== null) {
+            const refUuid = match[1];
+            if (refUuid && !seen.has(refUuid)) {
+              seen.add(refUuid);
+              const info = bumpFrequency.run(refUuid);
+              if ((info?.changes ?? 0) > 0) {
+                frequency_bumps += 1;
+              }
+            }
+          }
+        }
       }
 
       finishBatch.run(now, inserted, batch.id);
@@ -913,7 +1211,13 @@ async function toolDreamCommit(
       throw e;
     }
 
-    return { inserted, skipped_missing_label, batch_status: "done" };
+    return {
+      inserted,
+      skipped_missing_label,
+      auto_registered_sublabels,
+      frequency_bumps,
+      batch_status: "done",
+    };
   } finally {
     db.close();
   }
@@ -1045,7 +1349,10 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
               : 0;
             break;
           case "nenrin.recall_by_topic":
-            payload = await toolRecallByTopic(cwd, args as { topic: string; limit?: number });
+            payload = await toolRecallByTopic(
+              cwd,
+              args as { topic: string; limit?: number; include_detail?: boolean },
+            );
             hits = Array.isArray((payload as { hits?: unknown[] }).hits)
               ? (payload as { hits: unknown[] }).hits.length
               : 0;
@@ -1053,11 +1360,35 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
           case "nenrin.recall_by_label":
             payload = await toolRecallByLabel(
               cwd,
-              args as { label: string; category?: string; limit?: number },
+              args as {
+                label?: string;
+                labels?: string[];
+                op?: "AND" | "OR";
+                category?: string;
+                limit?: number;
+                include_detail?: boolean;
+              },
             );
             hits = Array.isArray((payload as { hits?: unknown[] }).hits)
               ? (payload as { hits: unknown[] }).hits.length
               : 0;
+            break;
+          case "nenrin.recall_by_frequency":
+            payload = await toolRecallByFrequency(
+              cwd,
+              args as {
+                top_n?: number;
+                window?: "1d" | "7d" | "30d" | "all";
+                include_detail?: boolean;
+              },
+            );
+            hits = Array.isArray((payload as { hits?: unknown[] }).hits)
+              ? (payload as { hits: unknown[] }).hits.length
+              : 0;
+            break;
+          case "nenrin.get_event_detail":
+            payload = await toolGetEventDetail(cwd, args as { event_id: number });
+            hits = (payload as { event?: unknown }).event ? 1 : 0;
             break;
           case "nenrin.dream_partial_batches":
             payload = await toolDreamPartialBatches(cwd);

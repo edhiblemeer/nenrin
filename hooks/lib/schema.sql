@@ -280,3 +280,16 @@ INSERT OR IGNORE INTO labels (name, category, description) VALUES
   ('leaf',      'ring', 'リアルタイムの反応'),
   ('candidate', 'ring', '見習い (Dreaming で判定待ち)'),
   ('archived',  'ring', '剪定済み (順位を下げるが消さない)');
+
+------------------------------------------------------------
+-- v4: event 側 サブ label (多対多)
+------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS event_labels (
+  event_id     INTEGER NOT NULL REFERENCES events(id) ON DELETE RESTRICT,
+  label_id     INTEGER NOT NULL REFERENCES labels(id),
+  assigned_by  TEXT NOT NULL,
+  created_at   INTEGER NOT NULL,
+  PRIMARY KEY (event_id, label_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_el_label ON event_labels(label_id);

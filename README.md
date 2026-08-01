@@ -92,8 +92,28 @@ Claude Code から、GitHub リポジトリをマーケットプレイスとし�
 | `/nenrin-init` | このプロジェクトに PERSONA ANCHOR を設置（人格レイヤー初期化）|
 | `/nenrin-ring` | 今の会話から判断基準を「年輪」として1本刻む（醸造 / 手動）|
 | `/nenrin-prune` | 溜まった年輪を剪定（良いものは[幹]へ昇格・古いものは削除）|
+| `/nenrin-recall` | 記憶を引き出す（話題・頻度・失敗・経緯など軸を選べる）*(v4)* |
 
 醸造（ring）× 剪定（prune）は **MemGPT の self-editing core memory** から借りた発想を、ゼロインフラ + git 管理で落としたもの。年輪を git commit すれば「いつ・なぜその判断基準が生まれたか」が `git blame` で追え、`git revert` で人格をロールバックできる。
+
+### `/nenrin-recall` の軸
+
+```
+/nenrin-recall                    会話から話題を抽出して引く
+/nenrin-recall <話題>             話題から引く（前方一致：「P/L」で「P/L 6月」も拾う）
+/nenrin-recall --frequency        よく参照される＝判断の芯
+/nenrin-recall --failure          過去の失敗と対策
+/nenrin-recall --recent           直近に決まったこと
+/nenrin-recall --label <名前>     ラベル指定（permanent / decision / unresolved …）
+/nenrin-recall --why <話題>       なぜそう決まったか（supersedes 連鎖を辿る）
+/nenrin-recall --all <話題>       topic + label + frequency を統合
+```
+
+複合指定（`--failure 広告`）はラベルで絞ってから話題で二次抽出する。
+
+v4 の M3（N turn ごとの促し）は **AI 宛て**のメッセージで、受け取った AI が自分で判断して引く。`/nenrin-recall` は **人が引かせる口**で、AI が引き忘れた時に強制できる。
+
+コマンドの手順には「0 件で止めず、表記ゆれか未記録かを `nenrin.stats` で切り分ける」「引いた記憶が自分の認識と食い違ったら必ず指摘する」を規律として埋めてある。
 
 ## Configuration
 

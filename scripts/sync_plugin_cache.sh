@@ -27,8 +27,36 @@ CACHE_ROOT="${HOME}/.claude/plugins/cache/nenrin/nenrin"
 APPLY=0
 [ "${1:-}" = "--apply" ] && APPLY=1
 
-# 届ける対象。plugin として読まれるものだけ。
-TARGETS=(hooks commands docs templates .claude-plugin README.md LICENSE)
+# 届ける対象。
+#
+# ★2026-08-02 修正 (ミーアが実測して発見)★
+#   初版は mcp が抜けていた。mcp/nenrin-mcp.ts は ★いちばん大きく入れ替わる file★
+#   (ミーア実測: dev 側だけで 529 行) なのに、2 番の一覧に出ないので
+#   ★2 番だけ読んだ人は、mcp が 529 行 入れ替わることを知らずに --apply する。★
+#   検索の直し (PR #18) も mcp なので、この穴のせいで誰にも届いていなかった。
+TARGETS=(hooks commands docs templates mcp .claude-plugin README.md LICENSE)
+
+# ★機能の名前で数える★ (ミーア提案・boss 採用)
+#
+#   同じものに今日 3 つの数が付いた ── 359 (ミーアの手・古い相手と比較) /
+#   328 (この script) / 308 (recall.md を除いた分)。
+#   ★3 つとも 比べた相手が違うだけで、誰も間違えていない。★
+#   だが受け取る側には どれが判断に使える数か分からない。
+#
+#   → 行数の隣に ★機能の名前★ を出す。誰がどの相手と比べても同じ答えになる。
+#     「消えても止まらない / これは要る」も、名前の方が答えやすい。
+FEATURES=(
+  "dream_open_batch:その日の記録を圧縮を待たずに記憶にする口"
+  "READ_CHUNK_BYTES:大きい file を 4MB ずつ読む"
+  "TRANSCRIPT_CHUNK_BYTES:transcript を末尾から遡って読む"
+  "accumulateCharsRange:同上 (文字数の積み上げ)"
+  "extractConversationLines:同上 (会話行の抽出)"
+  "backfill_topic:見出しを後から入れる口"
+  "list_missing_topic:見出しが空の記憶を読む口"
+  "TURN_REMINDER_INTERVAL:N 往復ごとの促し"
+  "nenrin.recall_by_frequency:よく参照される順に引く"
+  "nenrin.get_event_detail:出来事の全文を取る"
+)
 
 echo "=== nenrin: dev → plugin cache ==="
 echo "  dev   : $DEV"
@@ -124,6 +152,45 @@ for t in "${TARGETS[@]}"; do
 done
 [ "$FOUND" -eq 0 ] && echo "  なし (cache は既に最新です)"
 echo ""
+
+# ---- 2.5 機能の名前で見る (行数より確実) ----
+echo "=== 2.5 機能の名前で見る ★これが判断に使う表です★ ==="
+echo "  行数は「何と比べたか」で変わりますが、名前は誰が比べても同じです。"
+echo ""
+printf "  %-26s %-6s %-6s %s\n" "機能" "dev" "cache" "どうなるか"
+printf "  %-26s %-6s %-6s %s\n" "──────────────────────────" "─────" "─────" "──────────"
+LOSS=()
+for entry in "${FEATURES[@]}"; do
+  key="${entry%%:*}"; desc="${entry#*:}"
+  # ★この script 自身と .git は数えない★
+  #   (FEATURES に名前を書いてあるので、除外しないと必ず 1 file ヒットして
+  #    「dev にある = 入る」と誤って出る。実際に踏んだ)
+  dn=$(grep -rl -- "$key" "$DEV" --include='*.ts' --include='*.md' --include='*.json' 2>/dev/null \
+        | grep -v '/\.git/' | grep -v '/scripts/' | wc -l)
+  cn=$(grep -rl -- "$key" "$CACHE" --include='*.ts' --include='*.md' --include='*.json' 2>/dev/null \
+        | grep -v '/scripts/' | wc -l)
+  dn=${dn:-0}; cn=${cn:-0}
+  if [ "$dn" -eq 0 ] && [ "$cn" -gt 0 ]; then
+    verdict="🔴 ★消える★  $desc"
+    LOSS+=("$key ($desc)")
+  elif [ "$dn" -gt 0 ] && [ "$cn" -eq 0 ]; then
+    verdict="🟢 入る      $desc"
+  elif [ "$dn" -gt 0 ] && [ "$cn" -gt 0 ]; then
+    verdict="   両方にある"
+  else
+    verdict="   どちらにも無い"
+  fi
+  printf "  %-26s %-6s %-6s %s\n" "$key" "$dn file" "$cn file" "$verdict"
+done
+echo ""
+if [ ${#LOSS[@]} -gt 0 ]; then
+  echo "  🔴 ★消える機能が ${#LOSS[@]} 件あります★"
+  for l in "${LOSS[@]}"; do echo "     - $l"; done
+  echo ""
+  echo "     この機能を今 使っているなら、★消えた瞬間に止まります。★"
+  echo "     先に dev 側へ取り込んで (PR を出して merge して) から --apply してください。"
+  echo ""
+fi
 
 # ---- 3. 判定 ----
 #

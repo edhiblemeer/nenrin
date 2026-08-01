@@ -45,8 +45,13 @@ const CHECKPOINTS_PER_CYCLE = parseInt(process.env.NENRIN_CHECKPOINTS_PER_CYCLE 
 /** 促しすぎを防ぐ下限。 */
 const CHECKPOINT_FLOOR = 60000;
 
-/** v4 M3: 何 turn ごとに memory 見直し reminder を出すか。env で調整可。 */
-const TURN_REMINDER_INTERVAL = parseInt(process.env.NENRIN_TURN_REMINDER ?? "80", 10);
+/**
+ * v4 M3: 何 turn ごとに memory 見直し reminder を出すか。env で調整可。
+ * 2026-07-31: 80 → 40 に変更 (代表 directive)。80 は Opus 5 / 1M context の compact 発火想定
+ * (200-400 turn) から逆算した値だったが、実地では 1 セッションで 80 turn に到達する前に
+ * 話題が入れ替わることが多く、間隔として長すぎた。
+ */
+const TURN_REMINDER_INTERVAL = parseInt(process.env.NENRIN_TURN_REMINDER ?? "40", 10);
 /** v4 M1: 初回 auto-load で 頻度上位 何件 pull するか。 */
 const M1_TOP_FREQ = 10;
 /** v4 M1: 初回 auto-load で 併せて pull する label 名。 */

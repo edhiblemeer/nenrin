@@ -219,6 +219,47 @@ const TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: "nenrin.list_missing_topic",
+    description:
+      "★見出し (topic) が空の memory を返す。★ v3 以前に作られた memory は topic 列を持たないため、recall_by_topic / search が語で当たらず「重要度順に並べるだけ」の動きになる。この tool で対象を読み、あなたが 1 keyword (日本語) を決めて nenrin.backfill_topic で書き戻す。DB を手で書かせないための口。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 30 },
+        include_detail: {
+          type: "boolean",
+          default: false,
+          description: "true で detail (全文) も返す。判断に迷う時だけ使う (context を食う)。",
+        },
+      },
+    },
+  },
+  {
+    name: "nenrin.backfill_topic",
+    description:
+      "★見出し (topic) が空の memory に、後から topic を書き戻す。★ nenrin.list_missing_topic で読んだ内容から あなたが決めた 1 keyword (日本語) を渡す。既に topic がある memory は ★上書きしない★ (skipped に計上)。topics 表にも同時登録するので recall_by_topic で引けるようになる。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignments: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              memory_uuid: { type: "string" },
+              topic: {
+                type: "string",
+                description: "1 keyword (日本語)。話題の主軸。既存 memory の topic と表記を揃えること。",
+              },
+            },
+            required: ["memory_uuid", "topic"],
+          },
+        },
+      },
+      required: ["assignments"],
+    },
+  },
+  {
     name: "nenrin.dream_partial_batches",
     description:
       "Dreaming の processing 待ち (status='partial') な batch 一覧。あなたが会話ターン内で classify → nenrin.dream_commit するのが next step。",
@@ -444,22 +485,114 @@ function ftsSearch(
   limit: number,
 ): Array<{ rowid: number; memory_uuid: string }> {
   if (query.trim().length < 3) return [];
-  // FTS5 特殊文字を quotes で escape (シンプルに全体をフレーズ化)
-  const q = `"${query.replace(/"/g, '""')}"`;
-  try {
-    return db
-      .prepare(
-        `SELECT m.rowid, m.memory_uuid
-         FROM memories_fts f JOIN memories m ON f.rowid = m.rowid
-         WHERE memories_fts MATCH ?
-         ORDER BY bm25(memories_fts)
-         LIMIT ?`,
-      )
-      .all(q, limit) as Array<{ rowid: number; memory_uuid: string }>;
-  } catch {
-    // FTS5 syntax error 等 → 空で返して他軸に任せる
-    return [];
+
+  // ★2026-08-02 修正 (meer + boost が別々に実測して発見)★
+  //
+  //   旧実装は クエリ全体を 1 つのフレーズにしていた:  `"${query}"`
+  //   → 「残量 口 GraphQL」を ★その並びの文字列★ として探すので、当然 0 件。
+  //     meer の「残量」の記憶に 残量 が何度も入っていても当たらない。
+  //
+  //   FTS5 が常に 0 件を返すと、search は recency と importance だけで
+  //   候補を埋める。その 2 軸は ★語と無関係な順序★ なので、
+  //   ★どんな語で引いても同じ順・同じ点数が返る。★
+  //
+  //   boost の実測:  「失敗 対策 誤り」/「試験 テスト 入るか」/
+  //                「ラーメン 宇宙 自転車」→ ★すべて同じ 10 件・点数まで同じ★
+  //   meer の実測:  返った 3 件の点数 0.0246 / 0.0242 / 0.0238 = ほぼ横並び
+  //
+  //   件数は返るので、返り値からは壊れていると分からない。4 レーンが 6 日 気づかなかった。
+  //
+  //   → ★空白で分割し、語ごとの OR にする。★
+  //     日本語は分かち書きしないので AND だと厳しすぎる。OR で候補を取り、
+  //     順位付けは bm25 に任せる (複数語が当たる記憶ほど上位に来る)。
+  const raw = query
+    .trim()
+    .split(/[\s　]+/)
+    .filter((t) => t.length > 0);
+  if (!raw.length) return [];
+
+  // ★2026-08-02 第 2 の発見★ trigram 索引は ★3 文字未満の語を検索できない。★
+  //
+  //   実測 (秘書 DB):
+  //     MATCH '"広告"'       (2 文字) → ★0 件★
+  //     MATCH '"インスタ広告"' (6 文字) →  4 件
+  //   LIKE '%広告%' では 3 件以上ヒットするので、記憶自体は存在する。
+  //
+  //   日本語は 2 文字の語が非常に多い (広告 / 予算 / 停電 / 復旧 / 記憶 / 検索 …)。
+  //   ★つまり日本語での検索がほぼ機能していなかった。★
+  //   trigram は「3 文字の並び」で索引を作る仕様なので、これは実装の穴ではなく
+  //   tokenizer の制約。回避はクエリ側でやる。
+  //
+  //   → 3 文字以上は FTS5 (速い・bm25 で順位が付く)、
+  //     2 文字以下は LIKE で補い、両者を統合する。
+  const ftsTerms = raw.filter((t) => t.length >= 3);
+  const shortTerms = raw.filter((t) => t.length < 3);
+
+  const out: Array<{ rowid: number; memory_uuid: string }> = [];
+  const seen = new Set<string>();
+  const push = (rows: Array<{ rowid: number; memory_uuid: string }>) => {
+    for (const r of rows) {
+      if (seen.has(r.memory_uuid)) continue;
+      seen.add(r.memory_uuid);
+      out.push(r);
+    }
+  };
+
+  // 3 文字以上: FTS5 で OR 検索。bm25 順なので複数語が当たる記憶ほど上位に来る
+  if (ftsTerms.length) {
+    const q = ftsTerms.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
+    try {
+      push(
+        db
+          .prepare(
+            `SELECT m.rowid, m.memory_uuid
+             FROM memories_fts f JOIN memories m ON f.rowid = m.rowid
+             WHERE memories_fts MATCH ?
+             ORDER BY bm25(memories_fts)
+             LIMIT ?`,
+          )
+          .all(q, limit) as Array<{ rowid: number; memory_uuid: string }>,
+      );
+    } catch {
+      // FTS5 syntax error 等 → この軸は諦めて短語側に任せる
+    }
   }
+
+  // 2 文字以下: LIKE で補完。索引が効かないので遅いが、
+  // memory は project ローカルで数百件規模なので実用上問題にならない。
+  if (shortTerms.length && out.length < limit) {
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    const targets = ["content", "summary", "detail", "topic"].filter((c) => cols.has(c));
+    if (targets.length) {
+      const per = shortTerms.map(
+        () => `(${targets.map((c) => `${c} LIKE ?`).join(" OR ")})`,
+      );
+      const params: unknown[] = [];
+      for (const t of shortTerms) {
+        for (const _ of targets) params.push(`%${t}%`);
+      }
+      params.push(limit);
+      try {
+        push(
+          db
+            .prepare(
+              `SELECT rowid, memory_uuid FROM memories
+                WHERE ${per.join(" OR ")}
+                ORDER BY occurred_at DESC LIMIT ?`,
+            )
+            .all(...params) as Array<{ rowid: number; memory_uuid: string }>,
+        );
+      } catch {
+        // ここで落ちても呼び出し側は 0 件として扱えるので握りつぶす
+      }
+    }
+  }
+
+  return out.slice(0, limit);
 }
 
 /** filter に合致する memory_uuid の集合を返す (無ければ null = 全 memory OK) */
@@ -532,6 +665,14 @@ function applyFilter(
   return new Set(rows.map((r) => r.memory_uuid));
 }
 
+/** 0 件時の報告用に、実際に検索へ渡した語を分解して返す (利用者が誤字に気づける) */
+function query_terms_for_report(query: string): string[] {
+  return query
+    .trim()
+    .split(/[\s　]+/)
+    .filter((t) => t.length > 0);
+}
+
 async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
   const limit = Math.max(1, Math.min(50, args.limit ?? 5));
   const intent = args.intent ?? "current_state";
@@ -595,11 +736,20 @@ async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
     const impRank = rankMap(impRows);
 
     // RRF 合算
-    const candidates = new Set<string>([
-      ...semRank.keys(),
-      ...recRank.keys(),
-      ...impRank.keys(),
-    ]);
+    //
+    // ★2026-08-02 修正★ 旧実装は 3 軸の ★和集合★ を候補にしていた。
+    //   FTS5 が 0 件でも recency (新しい順 200 件) と importance (重要度順 200 件) が
+    //   候補を埋めるので、★必ず何かが返り「記録に無い」と判定できなかった。★
+    //
+    //   meer の指摘がここを突いている:
+    //     「引いて出てこなかった」を「記録が無い」と読むと間違えます
+    //      ⇒ 同じ形で「無い」と判断している所が他にもあるかもしれません
+    //
+    //   search は ★語で探す道具★ なので、語で当たったものを候補の必須条件にする。
+    //   recency / importance は「その中での順位付け」に使う (候補は増やさない)。
+    //   語で 0 件なら hits: [] を返し、fallback に最近のものを別枠で載せる。
+    //   → 呼び出し側が「hits が空 = その語では記録に無い」と判定できるようになる。
+    const candidates = new Set<string>(semRank.keys());
 
     type Scored = {
       memory_uuid: string;
@@ -647,9 +797,56 @@ async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
            FROM memories ORDER BY occurred_at DESC LIMIT ?`,
         )
         .all(limit);
+
+      // ★2026-08-02 追加★ 「なぜ 0 件だったか」を切り分けられる材料を返す。
+      //   meer の指摘:「引いて出てこなかった」を「記録が無い」と読むと間違える。
+      //   0 件には少なくとも 3 つの原因があり、返り値から区別できないと誤判定する。
+      const total = (db.prepare(`SELECT COUNT(*) AS n FROM memories`).get() as { n: number }).n;
+      const ftsRows = (
+        db.prepare(`SELECT COUNT(*) AS n FROM memories_fts`).get() as { n: number } | undefined
+      )?.n ?? 0;
+      const cols = new Set(
+        (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+          (r) => r.name,
+        ),
+      );
+      const missingTopic = cols.has("topic")
+        ? (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS n FROM memories WHERE (topic IS NULL OR topic = '') AND is_superseded = 0`,
+              )
+              .get() as { n: number }
+          ).n
+        : null;
+
+      let why: string;
+      if (total === 0) {
+        why = "この project にはまだ memory が 1 件もありません (dreaming が走っていない可能性)";
+      } else if (ftsRows === 0) {
+        why =
+          "★検索用の索引が空です。★ memory はあるのに索引に入っていません。schema migration が通っていない可能性があります (git pull して 1 度 hook を発火させてください)";
+      } else if (args.filter && Object.keys(args.filter).length > 0) {
+        why =
+          "語では当たりませんでした。filter を外して もう一度試すと当たる場合があります";
+      } else {
+        why =
+          "★語では当たりませんでした。= その語では記録に無い、と判定して構いません。★ " +
+          "別の言い回しでも 0 件なら、本当に記録がありません";
+      }
+
       return {
         hits: [],
+        searched_terms: query_terms_for_report(args.query),
+        why_zero: why,
+        diagnostics: {
+          total_memories: total,
+          fts_indexed_rows: ftsRows,
+          memories_missing_topic: missingTopic,
+        },
         fallback: fbRows,
+        fallback_note:
+          "★fallback は「語で当たったもの」ではありません。★ 単に新しい順の一覧です。hits が空なら その語では見つからなかった、と読んでください",
         relaxed_conditions: ["all filters removed, ordered by recency"],
       };
     }
@@ -934,6 +1131,201 @@ async function toolGetEventDetail(
   }
 }
 
+/**
+ * ★2026-08-02 追加★ 見出し (topic) が空の memory を読む口。
+ *
+ * ★なぜ要るか★ (boss 経由・boost の実測で発覚):
+ *   v3 以前に作られた memory は topic 列を持たない。実測 boost VPS = 51 件中 14 件しか
+ *   topic が入っておらず、残り 37 件は ★どんな語で引いても当たらない★。
+ *   その結果 search は「重要度順に並べる道具」に退化し、
+ *   ★「失敗 対策 誤り」でも「ラーメン 宇宙 自転車」でも同じ 10 件が同じ点数で返った。★
+ *
+ *   壊れていること自体は返り値からは分からない (件数は返るので)。
+ *   4 レーンが 6 日 気づかなかった。★静かに壊れる★ 典型。
+ *
+ * ★なぜ DB 直書きでなく tool にするか★:
+ *   各レーンには「DB を手で書かない」を規律として課している (boss が課した)。
+ *   規律を守らせたいなら ★道具の側に口を用意する★ のが筋で、
+ *   「例外的に手で書いていい」を作ると規律が崩れる。
+ */
+async function toolListMissingTopic(
+  cwd: string,
+  args: { limit?: number; include_detail?: boolean },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    if (!cols.has("topic")) {
+      return {
+        error:
+          "この DB は topic 列を持っていません (v3 以前)。先に nenrin を最新にして 1 度 hook を発火させ、schema migration を通してください。",
+        hint: "cd <あなたの nenrin> && git pull",
+      };
+    }
+
+    const limit = Math.min(Math.max(args.limit ?? 30, 1), 100);
+    const detail = args.include_detail === true;
+    const sel = detail
+      ? `memory_uuid, memory_type, content, summary, detail, importance_level, occurred_at, batch_id`
+      : `memory_uuid, memory_type, content, summary, importance_level, occurred_at, batch_id`;
+
+    const rows = db
+      .prepare(
+        `SELECT ${sel} FROM memories
+          WHERE (topic IS NULL OR topic = '')
+            AND is_superseded = 0
+          ORDER BY importance_level = 'critical' DESC,
+                   importance_level = 'high' DESC,
+                   occurred_at DESC
+          LIMIT ?`,
+      )
+      .all(limit);
+
+    const total = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM memories WHERE (topic IS NULL OR topic = '') AND is_superseded = 0`,
+        )
+        .get() as { n: number }
+    ).n;
+
+    // 既に使われている topic の一覧。表記を揃えるために出す
+    // (「広告」と「meer広告」が混ざると、どちらでも当たらなくなる)
+    const existing = (
+      db
+        .prepare(
+          `SELECT topic, COUNT(*) AS n FROM memories
+            WHERE topic IS NOT NULL AND topic != ''
+            GROUP BY topic ORDER BY n DESC LIMIT 30`,
+        )
+        .all() as Array<{ topic: string; n: number }>
+    ).map((r) => `${r.topic} (${r.n})`);
+
+    return {
+      missing_total: total,
+      returned: rows.length,
+      memories: rows,
+      existing_topics: existing,
+      guidance:
+        "各 memory の content / summary を読み、1 keyword (日本語) の見出しを決めて " +
+        "nenrin.backfill_topic({assignments:[{memory_uuid, topic}, ...]}) に渡してください。\n" +
+        "★existing_topics に近い話題があれば、その表記に合わせること。★ " +
+        "「広告」と「meer広告」のように揺れると、どちらの語でも引けなくなります。\n" +
+        "見出しは「あとで自分がこの記憶を探す時に打つ語」を選んでください。分類名ではありません。",
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * ★2026-08-02 追加★ 決めた見出しを書き戻す口。
+ *
+ * 既に topic がある memory は ★上書きしない★。
+ * 後から入れるのは「空を埋める」操作であって「決め直す」操作ではないため。
+ * (決め直したいなら dreaming で作り直す方が、経緯が残って正しい)
+ */
+async function toolBackfillTopic(
+  cwd: string,
+  args: { assignments: Array<{ memory_uuid: string; topic: string }> },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    if (!cols.has("topic")) {
+      return {
+        error: "この DB は topic 列を持っていません (v3 以前)。先に git pull して migration を通してください。",
+      };
+    }
+
+    const list = Array.isArray(args.assignments) ? args.assignments : [];
+    if (!list.length) return { error: "assignments が空です" };
+
+    const now = Date.now();
+    const upd = db.prepare(
+      `UPDATE memories SET topic = ?, updated_at = ?
+        WHERE memory_uuid = ? AND (topic IS NULL OR topic = '')`,
+    );
+    const insTopic = db.prepare(
+      `INSERT OR IGNORE INTO topics (memory_uuid, topic, assigned_by, created_at)
+       VALUES (?, ?, 'backfill', ?)`,
+    );
+    const exists = db.prepare(`SELECT topic FROM memories WHERE memory_uuid = ?`);
+
+    let updated = 0;
+    const skipped: Array<{ memory_uuid: string; reason: string }> = [];
+
+    db.exec("BEGIN");
+    try {
+      for (const a of list) {
+        const uuid = String(a?.memory_uuid ?? "").trim();
+        const topic = String(a?.topic ?? "").trim();
+        if (!uuid || !topic) {
+          skipped.push({ memory_uuid: uuid || "(空)", reason: "memory_uuid か topic が空" });
+          continue;
+        }
+        const row = exists.get(uuid) as { topic: string | null } | undefined;
+        if (!row) {
+          // ★実際に踏んだ★: 一覧を人が読む時に uuid を短く切って表示することがあり、
+          //   その切った形をそのまま渡すと 当然 見つからない。
+          //   「存在しません」だけだと ★記憶が消えたのかと誤解する★ ので、原因を書く。
+          const partial = db
+            .prepare(`SELECT COUNT(*) AS n FROM memories WHERE memory_uuid LIKE ?`)
+            .get(`${uuid}%`) as { n: number };
+          skipped.push({
+            memory_uuid: uuid,
+            reason:
+              partial.n > 0
+                ? `その uuid で始まる memory が ${partial.n} 件あります。★uuid が短縮されています。★ list_missing_topic が返した memory_uuid を そのまま (省略せず) 渡してください`
+                : "その memory_uuid は存在しません",
+          });
+          continue;
+        }
+        if (row.topic && row.topic.trim()) {
+          skipped.push({ memory_uuid: uuid, reason: `既に見出しがあります (${row.topic})` });
+          continue;
+        }
+        upd.run(topic, now, uuid);
+        insTopic.run(uuid, topic, now);
+        updated += 1;
+      }
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+
+    const remaining = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM memories WHERE (topic IS NULL OR topic = '') AND is_superseded = 0`,
+        )
+        .get() as { n: number }
+    ).n;
+
+    return {
+      updated,
+      skipped_count: skipped.length,
+      skipped,
+      missing_remaining: remaining,
+      next:
+        remaining > 0
+          ? `まだ ${remaining} 件 残っています。nenrin.list_missing_topic をもう一度呼んでください。`
+          : "★全部 埋まりました。★ nenrin.recall_by_topic で語から引けるようになっています。無関係な語で 0 件が返るか確かめてください。",
+    };
+  } finally {
+    db.close();
+  }
+}
+
 async function toolDreamPartialBatches(cwd: string): Promise<unknown> {
   const db = await openDB(cwd);
   try {
@@ -1146,8 +1538,18 @@ async function toolDreamCommit(
       `UPDATE memories SET is_superseded = 1, valid_to = ?, updated_at = ?
        WHERE memory_uuid = ?`,
     );
+    // 2026-08-02 修正 (boss 経由で boost が発見):
+    //   旧実装は `memories_generated = ?` に「この呼び出しで挿入した件数」を渡していた。
+    //   1 batch に対して dream_commit を複数回呼ぶと (紙が書き替わって partial に戻った時に起きる)、
+    //   ★最後の呼び出しの件数で上書きされる★。実測 boost 束1: 申告 1 / 実数 13。
+    //   累積 (+= ?) でも、途中で ROLLBACK した回があるとズレる。
+    //   → ★実数を数えて入れる★。これなら何回呼んでも、失敗が挟まっても、必ず実態と一致する。
     const finishBatch = db.prepare(
-      `UPDATE dreaming_batches SET status = 'done', ended_at = ?, memories_generated = ? WHERE id = ?`,
+      `UPDATE dreaming_batches
+          SET status = 'done',
+              ended_at = ?,
+              memories_generated = (SELECT COUNT(*) FROM memories WHERE batch_id = ?)
+        WHERE id = ?`,
     );
     // v4: サブ label 自動 INSERT (feedback:* / project:* prefix ある未知 label 用)
     const insertSubLabel = db.prepare(
@@ -1292,7 +1694,7 @@ async function toolDreamCommit(
         }
       }
 
-      finishBatch.run(now, inserted, batch.id);
+      finishBatch.run(now, batch.id, batch.id);
       db.exec("COMMIT");
     } catch (e) {
       db.exec("ROLLBACK");
@@ -1477,6 +1879,24 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
           case "nenrin.get_event_detail":
             payload = await toolGetEventDetail(cwd, args as { event_id: number });
             hits = (payload as { event?: unknown }).event ? 1 : 0;
+            break;
+          case "nenrin.list_missing_topic":
+            payload = await toolListMissingTopic(
+              cwd,
+              args as { limit?: number; include_detail?: boolean },
+            );
+            hits = Array.isArray((payload as { memories?: unknown[] }).memories)
+              ? (payload as { memories: unknown[] }).memories.length
+              : 0;
+            break;
+          case "nenrin.backfill_topic":
+            payload = await toolBackfillTopic(
+              cwd,
+              args as { assignments: Array<{ memory_uuid: string; topic: string }> },
+            );
+            hits = typeof (payload as { updated?: number }).updated === "number"
+              ? (payload as { updated: number }).updated
+              : 0;
             break;
           case "nenrin.dream_partial_batches":
             payload = await toolDreamPartialBatches(cwd);

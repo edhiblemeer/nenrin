@@ -41,12 +41,27 @@ if [ ! -d "$CACHE_ROOT" ]; then
   exit 1
 fi
 
-VERSIONS=$(ls -1 "$CACHE_ROOT" 2>/dev/null)
+VERSIONS=$(ls -1 "$CACHE_ROOT" 2>/dev/null | grep -v '\.bak\.' | grep -v '\.diff$')
 if [ -z "$VERSIONS" ]; then
   echo "🔴 cache の中にバージョンのフォルダがありません。"
   exit 1
 fi
 echo "  cache 内のバージョン: $(echo "$VERSIONS" | tr '\n' ' ')"
+
+# ---- ★cache は user 単位★ 同じ機械の全セッションが共有している ----
+#
+# 2026-08-02 に私 (秘書) が実際に踏んだ:
+#   「自分の cache」だと思って実験台にしたら、同じ Windows で動いていた
+#   tasteck / tasteck-manager / tasteck-marketing / boss / note関連 の
+#   ★5 セッション分も同時に書き換わった。★
+#   tasteck から「誰かが入れ替えた」と報告が上がって初めて気づいた。
+#
+# 落ち度ではなく、構造がそうなっている。だから ★実行前に必ず見せる★。
+echo ""
+echo "  ⚠ ★この cache は この機械の 全セッションが共有しています★"
+echo "    plugin は user 単位なので、あなたが --apply すると"
+echo "    ★同じ機械で動いている他の担当者の nenrin も 同時に入れ替わります。★"
+echo "    → --apply する前に 一声かけてください。"
 
 # 一番新しい (辞書順で最後の) を対象にする
 VER=$(echo "$VERSIONS" | sort | tail -1)
@@ -132,8 +147,21 @@ if [ "$APPLY" -eq 0 ]; then
   echo ""
   if [ "$DANGER" -eq 1 ]; then
     echo "   ★--apply すると 上の ⚠ の行は 上書きされます。★"
-    echo "   ただし (a) cache を丸ごと退避し (b) 差分を file に保存するので、"
-    echo "   後から読んで 必要な分だけ dev に取り込めます。"
+    echo ""
+    echo "   退避と差分は必ず作るので ★失われはしません★。"
+    echo "   ただし ★失われない と 止まらない は別です★ (2026-08-02 boost の指摘):"
+    echo ""
+    echo "     「消えた瞬間に、いま動いている何かが止まる可能性がある。"
+    echo "       止まってから拾うと、止まった理由を探す時間が要る」"
+    echo ""
+    echo "   ⚠ の行が ★何なのか分からないうちは --apply しないでください。★"
+    echo "   中身を出すには:"
+    for f in "${DANGER_FILES[@]}"; do
+      echo "     diff \"$CACHE/$f\" \"$DEV/$f\" | grep '^<'"
+    done
+    echo ""
+    echo "   出てきた行を読んで「消えても止まらない」と判断できてから進めてください。"
+    echo "   判断がつかない場合は、その行を貼って秘書レーンに聞いてください。"
   fi
   exit 0
 fi

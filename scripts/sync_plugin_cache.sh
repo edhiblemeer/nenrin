@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+#
+# nenrin: dev の中身を plugin cache へ届ける
+#
+# ★なぜ要るか★ (2026-08-02・boss が 2 レーンで実証)
+#
+#   実際に動いているのは ~/.claude/plugins/cache/... であって、git clone した
+#   dev directory ではない。cache は git ですらない (.git が無い)。
+#   ★git pull しても動いている側は 1 バイトも変わらない。★
+#
+#   さらに plugin は version でしか更新を判定しない。dev も cache も 0.1.0 なら
+#   「更新なし」とみなされ、再インストールしても中身が入れ替わらない。
+#
+#   実測: ミーアの cache には cache 側にしか無い行が 359 行あり (7/28 の大きい file
+#   対策)、ブーストの cache は逆に 677 行 少なかった。★レーンごとに枝分かれしている。★
+#
+#   → 単純な上書きは 誰かの直しを消す。まず差を見せて、消える物があれば止まる。
+#
+# 使い方:
+#   bash scripts/sync_plugin_cache.sh            # 差分を見るだけ (何も書かない)
+#   bash scripts/sync_plugin_cache.sh --apply    # 実際に届ける
+#
+set -uo pipefail
+
+DEV="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CACHE_ROOT="${HOME}/.claude/plugins/cache/nenrin/nenrin"
+APPLY=0
+[ "${1:-}" = "--apply" ] && APPLY=1
+
+# 届ける対象。plugin として読まれるものだけ。
+TARGETS=(hooks commands docs templates .claude-plugin README.md LICENSE)
+
+echo "=== nenrin: dev → plugin cache ==="
+echo "  dev   : $DEV"
+echo "  cache : $CACHE_ROOT"
+echo ""
+
+if [ ! -d "$CACHE_ROOT" ]; then
+  echo "🔴 cache がありません。plugin が入っていない可能性があります。"
+  echo "   /plugin install nenrin@nenrin を先に実行してください。"
+  exit 1
+fi
+
+VERSIONS=$(ls -1 "$CACHE_ROOT" 2>/dev/null)
+if [ -z "$VERSIONS" ]; then
+  echo "🔴 cache の中にバージョンのフォルダがありません。"
+  exit 1
+fi
+echo "  cache 内のバージョン: $(echo "$VERSIONS" | tr '\n' ' ')"
+
+# 一番新しい (辞書順で最後の) を対象にする
+VER=$(echo "$VERSIONS" | sort | tail -1)
+CACHE="$CACHE_ROOT/$VER"
+echo "  対象: $CACHE"
+echo ""
+
+# ---- 1. cache 側にしか無い行があるか調べる (消えると困るもの) ----
+echo "=== 1. cache 側にしか無い行を探す (消したくないもの) ==="
+DANGER=0
+DANGER_FILES=()
+while IFS= read -r rel; do
+  d="$DEV/$rel"
+  c="$CACHE/$rel"
+  [ -f "$c" ] || continue
+  if [ ! -f "$d" ]; then
+    echo "  ⚠ $rel : dev に無い (cache にだけ在る file)"
+    DANGER=1; DANGER_FILES+=("$rel")
+    continue
+  fi
+  # cache にあって dev に無い行を数える
+  only=$(comm -13 <(sort "$d") <(sort "$c") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
+  only=${only:-0}
+  if [ "$only" -gt 0 ]; then
+    echo "  ⚠ $rel : cache 側にしか無い行が $only 行"
+    DANGER=1; DANGER_FILES+=("$rel")
+  fi
+done < <(cd "$CACHE" && find . -type f \( -name '*.ts' -o -name '*.md' -o -name '*.json' -o -name '*.sql' \) 2>/dev/null | sed 's|^\./||')
+
+if [ "$DANGER" -eq 0 ]; then
+  echo "  なし (cache に独自の直しは入っていません)"
+fi
+echo ""
+
+# ---- 2. dev 側にしか無い行 (届けたいもの) ----
+echo "=== 2. dev 側にしか無い行 (届けたいもの) ==="
+FOUND=0
+for t in "${TARGETS[@]}"; do
+  [ -e "$DEV/$t" ] || continue
+  if [ -d "$DEV/$t" ]; then
+    while IFS= read -r f; do
+      rel="${f#$DEV/}"
+      c="$CACHE/$rel"
+      if [ ! -f "$c" ]; then
+        echo "  + $rel (cache に無い)"; FOUND=1; continue
+      fi
+      only=$(comm -23 <(sort "$f") <(sort "$c") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
+      only=${only:-0}
+      [ "$only" -gt 0 ] && { echo "  + $rel ($only 行)"; FOUND=1; }
+    done < <(find "$DEV/$t" -type f \( -name '*.ts' -o -name '*.md' -o -name '*.json' -o -name '*.sql' \) 2>/dev/null)
+  else
+    c="$CACHE/$t"
+    if [ ! -f "$c" ]; then echo "  + $t (cache に無い)"; FOUND=1
+    else
+      only=$(comm -23 <(sort "$DEV/$t") <(sort "$c") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
+      only=${only:-0}
+      [ "$only" -gt 0 ] && { echo "  + $t ($only 行)"; FOUND=1; }
+    fi
+  fi
+done
+[ "$FOUND" -eq 0 ] && echo "  なし (cache は既に最新です)"
+echo ""
+
+# ---- 3. 判定 ----
+#
+# ★注意★ 「cache 側にしか無い行」は 独自の直し とは限らない。
+#   単に古い実装の行も そう見える (実測: 秘書の cache は 6月版で、
+#   reinject.ts に 127 行の「cache 側にしか無い行」が出たが、中身は旧実装だった)。
+#   自動では見分けられないので ★止めずに、失われない形で進める★:
+#     - 上書き前に cache を丸ごと退避する
+#     - 「cache 側にしか無い行」の差分を file に保存する
+#     - どこに保存したかを最後に出す
+#   これなら後から読んで、必要な分だけ dev に取り込める。
+
+if [ "$FOUND" -eq 0 ] && [ "$DANGER" -eq 0 ]; then
+  echo "✅ 届けるものがありません。cache は最新です。"
+  exit 0
+fi
+
+if [ "$APPLY" -eq 0 ]; then
+  echo "ℹ️  ここまで見るだけです。実際に届けるには:"
+  echo "     bash scripts/sync_plugin_cache.sh --apply"
+  echo ""
+  if [ "$DANGER" -eq 1 ]; then
+    echo "   ★--apply すると 上の ⚠ の行は 上書きされます。★"
+    echo "   ただし (a) cache を丸ごと退避し (b) 差分を file に保存するので、"
+    echo "   後から読んで 必要な分だけ dev に取り込めます。"
+  fi
+  exit 0
+fi
+
+# ---- 4. 実行 ----
+echo "=== 4. 届けます ==="
+STAMP=$(date +%Y%m%d-%H%M%S)
+BAK="$CACHE_ROOT/$VER.bak.$STAMP"
+cp -r "$CACHE" "$BAK" && echo "  退避: $BAK"
+
+# cache 側にしか無い行を file に残す (後から読んで dev に取り込めるように)
+DIFFOUT=""
+if [ "$DANGER" -eq 1 ]; then
+  DIFFOUT="$CACHE_ROOT/cache-only-lines.$STAMP.diff"
+  {
+    echo "# nenrin: 上書き前の cache にしか無かった行"
+    echo "# 生成 $STAMP / cache=$CACHE"
+    echo "#"
+    echo "# 読み方: '<' が cache 側 (これから消える行)、'>' が dev 側。"
+    echo "# 消えて困る行があれば dev に取り込んで PR を出してください。"
+    echo ""
+    for f in "${DANGER_FILES[@]}"; do
+      echo "════════════════════════════════════════"
+      echo "── $f"
+      echo "════════════════════════════════════════"
+      if [ -f "$DEV/$f" ]; then
+        diff "$CACHE/$f" "$DEV/$f" 2>/dev/null || true
+      else
+        echo "(dev 側にこの file はありません。cache 側の全文を残します)"
+        echo ""
+        cat "$CACHE/$f" 2>/dev/null || true
+      fi
+      echo ""
+    done
+  } > "$DIFFOUT" 2>/dev/null
+  echo "  差分を保存: $DIFFOUT"
+fi
+
+for t in "${TARGETS[@]}"; do
+  [ -e "$DEV/$t" ] || continue
+  if [ -d "$DEV/$t" ]; then
+    mkdir -p "$CACHE/$t"
+    cp -r "$DEV/$t/." "$CACHE/$t/" && echo "  → $t/"
+  else
+    cp "$DEV/$t" "$CACHE/$t" && echo "  → $t"
+  fi
+done
+
+echo ""
+echo "✅ 届きました。"
+echo ""
+if [ -n "$DIFFOUT" ]; then
+  echo "★上書きされた行があります★"
+  echo "  $DIFFOUT"
+  echo "  → 中を読んで、消えて困る行があれば dev に取り込んで PR を出してください。"
+  echo ""
+fi
+echo "★次にやること★"
+echo "  1. セッションを再起動してください (hook は起動時に読まれます)"
+echo "  2. 再起動後に これで確かめてください:"
+echo "       /nenrin-recall ラーメン 宇宙 自転車"
+echo "     ★0 件になれば直っています。★ 何か返るならまだ古いままです。"
+echo ""
+echo "  戻したい時: rm -rf \"$CACHE\" && mv \"$BAK\" \"$CACHE\""

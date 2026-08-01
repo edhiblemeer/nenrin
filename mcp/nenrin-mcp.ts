@@ -219,6 +219,47 @@ const TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: "nenrin.list_missing_topic",
+    description:
+      "★見出し (topic) が空の memory を返す。★ v3 以前に作られた memory は topic 列を持たないため、recall_by_topic / search が語で当たらず「重要度順に並べるだけ」の動きになる。この tool で対象を読み、あなたが 1 keyword (日本語) を決めて nenrin.backfill_topic で書き戻す。DB を手で書かせないための口。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 30 },
+        include_detail: {
+          type: "boolean",
+          default: false,
+          description: "true で detail (全文) も返す。判断に迷う時だけ使う (context を食う)。",
+        },
+      },
+    },
+  },
+  {
+    name: "nenrin.backfill_topic",
+    description:
+      "★見出し (topic) が空の memory に、後から topic を書き戻す。★ nenrin.list_missing_topic で読んだ内容から あなたが決めた 1 keyword (日本語) を渡す。既に topic がある memory は ★上書きしない★ (skipped に計上)。topics 表にも同時登録するので recall_by_topic で引けるようになる。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignments: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              memory_uuid: { type: "string" },
+              topic: {
+                type: "string",
+                description: "1 keyword (日本語)。話題の主軸。既存 memory の topic と表記を揃えること。",
+              },
+            },
+            required: ["memory_uuid", "topic"],
+          },
+        },
+      },
+      required: ["assignments"],
+    },
+  },
+  {
     name: "nenrin.dream_partial_batches",
     description:
       "Dreaming の processing 待ち (status='partial') な batch 一覧。あなたが会話ターン内で classify → nenrin.dream_commit するのが next step。",
@@ -934,6 +975,201 @@ async function toolGetEventDetail(
   }
 }
 
+/**
+ * ★2026-08-02 追加★ 見出し (topic) が空の memory を読む口。
+ *
+ * ★なぜ要るか★ (boss 経由・boost の実測で発覚):
+ *   v3 以前に作られた memory は topic 列を持たない。実測 boost VPS = 51 件中 14 件しか
+ *   topic が入っておらず、残り 37 件は ★どんな語で引いても当たらない★。
+ *   その結果 search は「重要度順に並べる道具」に退化し、
+ *   ★「失敗 対策 誤り」でも「ラーメン 宇宙 自転車」でも同じ 10 件が同じ点数で返った。★
+ *
+ *   壊れていること自体は返り値からは分からない (件数は返るので)。
+ *   4 レーンが 6 日 気づかなかった。★静かに壊れる★ 典型。
+ *
+ * ★なぜ DB 直書きでなく tool にするか★:
+ *   各レーンには「DB を手で書かない」を規律として課している (boss が課した)。
+ *   規律を守らせたいなら ★道具の側に口を用意する★ のが筋で、
+ *   「例外的に手で書いていい」を作ると規律が崩れる。
+ */
+async function toolListMissingTopic(
+  cwd: string,
+  args: { limit?: number; include_detail?: boolean },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    if (!cols.has("topic")) {
+      return {
+        error:
+          "この DB は topic 列を持っていません (v3 以前)。先に nenrin を最新にして 1 度 hook を発火させ、schema migration を通してください。",
+        hint: "cd <あなたの nenrin> && git pull",
+      };
+    }
+
+    const limit = Math.min(Math.max(args.limit ?? 30, 1), 100);
+    const detail = args.include_detail === true;
+    const sel = detail
+      ? `memory_uuid, memory_type, content, summary, detail, importance_level, occurred_at, batch_id`
+      : `memory_uuid, memory_type, content, summary, importance_level, occurred_at, batch_id`;
+
+    const rows = db
+      .prepare(
+        `SELECT ${sel} FROM memories
+          WHERE (topic IS NULL OR topic = '')
+            AND is_superseded = 0
+          ORDER BY importance_level = 'critical' DESC,
+                   importance_level = 'high' DESC,
+                   occurred_at DESC
+          LIMIT ?`,
+      )
+      .all(limit);
+
+    const total = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM memories WHERE (topic IS NULL OR topic = '') AND is_superseded = 0`,
+        )
+        .get() as { n: number }
+    ).n;
+
+    // 既に使われている topic の一覧。表記を揃えるために出す
+    // (「広告」と「meer広告」が混ざると、どちらでも当たらなくなる)
+    const existing = (
+      db
+        .prepare(
+          `SELECT topic, COUNT(*) AS n FROM memories
+            WHERE topic IS NOT NULL AND topic != ''
+            GROUP BY topic ORDER BY n DESC LIMIT 30`,
+        )
+        .all() as Array<{ topic: string; n: number }>
+    ).map((r) => `${r.topic} (${r.n})`);
+
+    return {
+      missing_total: total,
+      returned: rows.length,
+      memories: rows,
+      existing_topics: existing,
+      guidance:
+        "各 memory の content / summary を読み、1 keyword (日本語) の見出しを決めて " +
+        "nenrin.backfill_topic({assignments:[{memory_uuid, topic}, ...]}) に渡してください。\n" +
+        "★existing_topics に近い話題があれば、その表記に合わせること。★ " +
+        "「広告」と「meer広告」のように揺れると、どちらの語でも引けなくなります。\n" +
+        "見出しは「あとで自分がこの記憶を探す時に打つ語」を選んでください。分類名ではありません。",
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * ★2026-08-02 追加★ 決めた見出しを書き戻す口。
+ *
+ * 既に topic がある memory は ★上書きしない★。
+ * 後から入れるのは「空を埋める」操作であって「決め直す」操作ではないため。
+ * (決め直したいなら dreaming で作り直す方が、経緯が残って正しい)
+ */
+async function toolBackfillTopic(
+  cwd: string,
+  args: { assignments: Array<{ memory_uuid: string; topic: string }> },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    if (!cols.has("topic")) {
+      return {
+        error: "この DB は topic 列を持っていません (v3 以前)。先に git pull して migration を通してください。",
+      };
+    }
+
+    const list = Array.isArray(args.assignments) ? args.assignments : [];
+    if (!list.length) return { error: "assignments が空です" };
+
+    const now = Date.now();
+    const upd = db.prepare(
+      `UPDATE memories SET topic = ?, updated_at = ?
+        WHERE memory_uuid = ? AND (topic IS NULL OR topic = '')`,
+    );
+    const insTopic = db.prepare(
+      `INSERT OR IGNORE INTO topics (memory_uuid, topic, assigned_by, created_at)
+       VALUES (?, ?, 'backfill', ?)`,
+    );
+    const exists = db.prepare(`SELECT topic FROM memories WHERE memory_uuid = ?`);
+
+    let updated = 0;
+    const skipped: Array<{ memory_uuid: string; reason: string }> = [];
+
+    db.exec("BEGIN");
+    try {
+      for (const a of list) {
+        const uuid = String(a?.memory_uuid ?? "").trim();
+        const topic = String(a?.topic ?? "").trim();
+        if (!uuid || !topic) {
+          skipped.push({ memory_uuid: uuid || "(空)", reason: "memory_uuid か topic が空" });
+          continue;
+        }
+        const row = exists.get(uuid) as { topic: string | null } | undefined;
+        if (!row) {
+          // ★実際に踏んだ★: 一覧を人が読む時に uuid を短く切って表示することがあり、
+          //   その切った形をそのまま渡すと 当然 見つからない。
+          //   「存在しません」だけだと ★記憶が消えたのかと誤解する★ ので、原因を書く。
+          const partial = db
+            .prepare(`SELECT COUNT(*) AS n FROM memories WHERE memory_uuid LIKE ?`)
+            .get(`${uuid}%`) as { n: number };
+          skipped.push({
+            memory_uuid: uuid,
+            reason:
+              partial.n > 0
+                ? `その uuid で始まる memory が ${partial.n} 件あります。★uuid が短縮されています。★ list_missing_topic が返した memory_uuid を そのまま (省略せず) 渡してください`
+                : "その memory_uuid は存在しません",
+          });
+          continue;
+        }
+        if (row.topic && row.topic.trim()) {
+          skipped.push({ memory_uuid: uuid, reason: `既に見出しがあります (${row.topic})` });
+          continue;
+        }
+        upd.run(topic, now, uuid);
+        insTopic.run(uuid, topic, now);
+        updated += 1;
+      }
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+
+    const remaining = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM memories WHERE (topic IS NULL OR topic = '') AND is_superseded = 0`,
+        )
+        .get() as { n: number }
+    ).n;
+
+    return {
+      updated,
+      skipped_count: skipped.length,
+      skipped,
+      missing_remaining: remaining,
+      next:
+        remaining > 0
+          ? `まだ ${remaining} 件 残っています。nenrin.list_missing_topic をもう一度呼んでください。`
+          : "★全部 埋まりました。★ nenrin.recall_by_topic で語から引けるようになっています。無関係な語で 0 件が返るか確かめてください。",
+    };
+  } finally {
+    db.close();
+  }
+}
+
 async function toolDreamPartialBatches(cwd: string): Promise<unknown> {
   const db = await openDB(cwd);
   try {
@@ -1146,8 +1382,18 @@ async function toolDreamCommit(
       `UPDATE memories SET is_superseded = 1, valid_to = ?, updated_at = ?
        WHERE memory_uuid = ?`,
     );
+    // 2026-08-02 修正 (boss 経由で boost が発見):
+    //   旧実装は `memories_generated = ?` に「この呼び出しで挿入した件数」を渡していた。
+    //   1 batch に対して dream_commit を複数回呼ぶと (紙が書き替わって partial に戻った時に起きる)、
+    //   ★最後の呼び出しの件数で上書きされる★。実測 boost 束1: 申告 1 / 実数 13。
+    //   累積 (+= ?) でも、途中で ROLLBACK した回があるとズレる。
+    //   → ★実数を数えて入れる★。これなら何回呼んでも、失敗が挟まっても、必ず実態と一致する。
     const finishBatch = db.prepare(
-      `UPDATE dreaming_batches SET status = 'done', ended_at = ?, memories_generated = ? WHERE id = ?`,
+      `UPDATE dreaming_batches
+          SET status = 'done',
+              ended_at = ?,
+              memories_generated = (SELECT COUNT(*) FROM memories WHERE batch_id = ?)
+        WHERE id = ?`,
     );
     // v4: サブ label 自動 INSERT (feedback:* / project:* prefix ある未知 label 用)
     const insertSubLabel = db.prepare(
@@ -1292,7 +1538,7 @@ async function toolDreamCommit(
         }
       }
 
-      finishBatch.run(now, inserted, batch.id);
+      finishBatch.run(now, batch.id, batch.id);
       db.exec("COMMIT");
     } catch (e) {
       db.exec("ROLLBACK");
@@ -1477,6 +1723,24 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
           case "nenrin.get_event_detail":
             payload = await toolGetEventDetail(cwd, args as { event_id: number });
             hits = (payload as { event?: unknown }).event ? 1 : 0;
+            break;
+          case "nenrin.list_missing_topic":
+            payload = await toolListMissingTopic(
+              cwd,
+              args as { limit?: number; include_detail?: boolean },
+            );
+            hits = Array.isArray((payload as { memories?: unknown[] }).memories)
+              ? (payload as { memories: unknown[] }).memories.length
+              : 0;
+            break;
+          case "nenrin.backfill_topic":
+            payload = await toolBackfillTopic(
+              cwd,
+              args as { assignments: Array<{ memory_uuid: string; topic: string }> },
+            );
+            hits = typeof (payload as { updated?: number }).updated === "number"
+              ? (payload as { updated: number }).updated
+              : 0;
             break;
           case "nenrin.dream_partial_batches":
             payload = await toolDreamPartialBatches(cwd);

@@ -27,9 +27,7 @@ import {
   CLASSIFIER_VERSION,
   PROJECTION_VERSION,
 } from "../hooks/lib/db.ts";
-import { inboxDir } from "../hooks/lib/paths.ts";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join, basename } from "node:path";
+import { measureUnwritten, unwrittenNotice } from "../hooks/lib/unwritten.ts";
 
 // ---------- MCP protocol types (自前定義) ----------
 
@@ -881,68 +879,6 @@ function bumpRecalled(
   }
 }
 
-/**
- * ★未記入 — 紙に書いたが、まだ記憶になっていない量★
- *
- * ★なぜ要るか★ (代表 2026-08-02 20:15):
- *   「nenrin 記憶DB呼び出し時に上記をやればいいんでないかな?
- *     ★未記入のテキスト量で促す。★ 22時って概念は最低ラインで頻繁にやっていい」
- *
- * ★同日 hook 側に入れた「紙の伸び」(PR #38) では足りなかった★:
- *   あれは「前回 促してからの伸び」= ★差分★。一度 促すと基準が引き直され、
- *   溜まったまま放っておいてもそれ以上は鳴らない。
- *   実測 (2026-08-02・秘書の席): 差分方式で見逃していた累積は ★94,610 bytes★。
- *   7/28 の紙は 9,996 bytes のうち ★34 bytes しか読まれていなかった★。
- *   fleet 合計では ★約 72 万 bytes★ が未記入のまま残っていた。
- *
- * ★測り方をここに書き留める理由★:
- *   最初 私は「記憶がどの出来事から出たか」(memories.source_event_id) で測ろうとして
- *   失敗した。56 本のうち紐づいていたのは 38 本、レーンによっては 0 本で、
- *   ★測り方そのものが穴だった★。
- *
- *   正しくは ★紙の大きさ − どこまで読んだか★。
- *   読んだ位置は events.source_path / source_line に元から入っている
- *   (source_line は行番号ではなく ★紙の何 byte 目まで★ を指す)。
- *
- * 失敗しても本業を止めない。数えられなければ null を返して黙る。
- */
-function unwrittenBytes(
-  cwd: string,
-  db: ReturnType<typeof openDB> extends Promise<infer T> ? T : never,
-): { total: number; worst: string | null } | null {
-  try {
-    const dir = inboxDir(cwd);
-    if (!existsSync(dir)) return null;
-
-    // 紙ごとに「どこまで読んだか」を引く
-    const read = new Map<string, number>();
-    for (const r of db
-      .prepare(
-        `SELECT source_path AS p, MAX(source_line) AS mx FROM events
-          WHERE source_path IS NOT NULL GROUP BY source_path`,
-      )
-      .all() as { p: string; mx: number | null }[]) {
-      read.set(basename(r.p), r.mx ?? 0);
-    }
-
-    let total = 0;
-    let worst: string | null = null;
-    let worstLeft = 0;
-    for (const f of readdirSync(dir).filter((x) => /^\d{4}-\d{2}-\d{2}\.md$/.test(x))) {
-      const size = statSync(join(dir, f)).size;
-      const left = Math.max(0, size - (read.get(f) ?? 0));
-      total += left;
-      if (left > worstLeft) {
-        worstLeft = left;
-        worst = f;
-      }
-    }
-    return { total, worst };
-  } catch {
-    return null;
-  }
-}
-
 /** 未記入がこの量を超えていたら、記憶を引くたびに一言 添える。 */
 const UNWRITTEN_WARN_BYTES = parseInt(
   process.env.NENRIN_UNWRITTEN_WARN_BYTES ?? "8000",
@@ -962,9 +898,14 @@ const RECALL_TOOLS = new Set([
 /**
  * 記憶を引いた結果に「未記入がこれだけ残っています」を添える。
  *
- * ★引いた瞬間に出すのが肝★: 「0 件でした」と「未記入が 94KB あります」が
+ * ★引いた瞬間に出すのが肝★: 「0 件でした」と「未記入が残っています」が
  * 同じ画面に並べば、なぜ 0 件なのかがその場で分かる。
  * 別の場所で警告しても、引いている人には届かない。
+ *
+ * ★測り方は hooks/lib/unwritten.ts に 1 箇所だけ置く★:
+ *   同じ計算を hook 側と MCP 側に別々に書いたら、案の定 私は片方だけ古い
+ *   持ち方 (紙の byte 位置) で書いてしまい、★94,610 bytes という嘘の数を出した★。
+ *   正しくは 0 bytes だった (紙はもう取り込まれており、止まっていたのは次の段)。
  *
  * 溜まっていなければ何も足さない (静かにする)。
  * 数えられなくても、引けた結果は必ずそのまま返す。
@@ -972,21 +913,17 @@ const RECALL_TOOLS = new Set([
 async function attachUnwritten(cwd: string, payload: unknown): Promise<unknown> {
   try {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
-    const db = await openDB(cwd);
-    const u = unwrittenBytes(cwd, db);
-    if (!u || u.total < UNWRITTEN_WARN_BYTES) return payload;
-
-    const kb = (u.total / 1000).toFixed(1);
+    const u = await measureUnwritten(cwd);
+    const msg = unwrittenNotice(u, UNWRITTEN_WARN_BYTES);
+    if (!msg || !u) return payload;
     return {
       ...(payload as Record<string, unknown>),
       unwritten_notice:
-        `🌳 ★紙に書いたまま、まだ記憶になっていない分が ${kb}KB あります` +
-        (u.worst ? ` (いちばん多いのは ${u.worst})` : "") +
-        "。★ " +
-        "引いて見つからなかった事柄は、ここに埋もれている可能性があります。" +
-        "「記録が無い」と決める前に、nenrin.dream_open_batch で今の紙を記憶にしてください " +
-        "(22 時を待つ必要はありません。溜まったらいつでも)。",
+        msg +
+        "\n   ※ 引いて見つからなかった事柄は、ここに埋もれている可能性があります。" +
+        "「記録が無い」と決める前に、上を済ませてください。",
       unwritten_bytes: u.total,
+      unwritten_pending_batches: u.pendingBatches,
     };
   } catch {
     return payload;

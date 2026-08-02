@@ -28,6 +28,7 @@ import type { SessionState } from "./lib/hookio.ts";
 import { estimateTokens } from "./lib/tokens.ts";
 import { today, inboxPath, inboxDir } from "./lib/paths.ts";
 import { openDB, dbPath } from "./lib/db.ts";
+import { measureUnwritten, unwrittenNotice } from "./lib/unwritten.ts";
 
 const REINJECT_TOKENS = parseInt(process.env.NENRIN_REINJECT_TOKENS ?? "60000", 10);
 
@@ -212,71 +213,6 @@ const DREAM_PROMPT_EVERY_TURNS = parseInt(
 );
 
 /**
- * ★未記入 — 紙に書いたが、まだ記憶になっていない量★
- *
- * 紙の大きさから「どこまで読んだか」を引く。読んだ位置は events.source_path /
- * source_line に元から入っている (source_line は行番号ではなく ★何 byte 目まで★)。
- *
- * ★最初 私はこれを memories.source_event_id で測ろうとして失敗した★:
- *   56 本のうち紐づいていたのは 38 本、レーンによっては 0 本。
- *   ★測り方そのものが穴で、0 と出ても「溜まっていない」とは言えなかった。★
- */
-async function unwrittenBytes(
-  cwd: string,
-): Promise<{ total: number; worst: string | null } | null> {
-  try {
-    const dir = inboxDir(cwd);
-    if (!existsSync(dir)) return null;
-
-    // ★どこまで読んだか★ を引く。
-    //
-    // ★DB がまだ無い場合は「読んだ位置ゼロ」として続ける。★
-    //   ここで黙ると、★一度も記憶にしていない席 (= 未記入 100%) で
-    //   いちばん促すべき時に何も出ない★。
-    //   (実測 2026-08-02: 隔離環境で紙 12KB を置いても促しが出ず、
-    //    原因は「DB が無いので測れない → null → 黙る」だった)
-    const read = new Map<string, number>();
-    if (existsSync(dbPath(cwd))) {
-      try {
-        const db = await openDB(cwd);
-        try {
-          for (const r of db
-            .prepare(
-              `SELECT source_path AS p, MAX(source_line) AS mx FROM events
-                WHERE source_path IS NOT NULL GROUP BY source_path`,
-            )
-            .all() as { p: string; mx: number | null }[]) {
-            read.set(basename(r.p), r.mx ?? 0);
-          }
-        } finally {
-          db.close();
-        }
-      } catch {
-        // 読めなければ「読んだ位置ゼロ」のまま続ける (多めに促す側に倒す)
-      }
-    }
-
-    let total = 0;
-    let worst: string | null = null;
-    let worstLeft = 0;
-    for (const f of readdirSync(dir).filter((x) =>
-      /^\d{4}-\d{2}-\d{2}\.md$/.test(x),
-    )) {
-      const size = statSync(join(dir, f)).size;
-      const left = Math.max(0, size - (read.get(f) ?? 0));
-      total += left;
-      if (left > worstLeft) {
-        worstLeft = left;
-        worst = f;
-      }
-    }
-    return { total, worst };
-  } catch {
-    return null;
-  }
-}
-
-/**
  * ★差分ではなく累積で促す★ (代表 2026-08-02 20:15
  *   「未記入のテキスト量で促す。22時って概念は最低ラインで頻繁にやっていい」)
  *
@@ -292,28 +228,16 @@ async function unwrittenBytes(
  */
 async function paperGrewPrompt(cwd: string, s: SessionState): Promise<string | null> {
   try {
-    const u = await unwrittenBytes(cwd);
-    if (!u || u.total < DREAM_PAPER_BYTES) return null;
+    const u = await measureUnwritten(cwd);
+    const msg = unwrittenNotice(u, DREAM_PAPER_BYTES);
+    if (!msg) return null;
 
     // 溜まっていても毎ターンは鳴らさない
     const turn = s.turnCount ?? 0;
     const last = s.lastDreamPromptTurn ?? -DREAM_PROMPT_EVERY_TURNS;
     if (turn - last < DREAM_PROMPT_EVERY_TURNS) return null;
     s.lastDreamPromptTurn = turn;
-
-    const kb = (u.total / 1000).toFixed(1);
-    return (
-      `🌳 [nenrin] ★紙に書いたまま記憶になっていない分が ${kb}KB あります` +
-      (u.worst ? ` (いちばん多いのは ${u.worst})` : "") +
-      "。いま記憶にしてください。★\n" +
-      "   夜まで待つと、この会話が終わった時点で入らないものが出ます。\n" +
-      "   22 時は最低ラインであって、溜まったらいつ走らせても構いません。\n" +
-      '   1. nenrin.dream_open_batch({note: "なぜ今 開けたか"})\n' +
-      "   2. nenrin.dream_get_batch({batch_id}) で中身を読む\n" +
-      "   3. nenrin.dream_commit({batch_id, memories}) で記憶にする\n" +
-      "   ※ 抽出できるものが無ければ memories:[] で commit して構いません。\n" +
-      "   ※ この知らせは記憶にするまで、間を空けて出ます。"
-    );
+    return msg;
   } catch {
     return null; // 出せなくても本業を止めない
   }

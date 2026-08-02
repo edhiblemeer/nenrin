@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
 #
-# nenrin: dev の中身を plugin cache へ届ける
+# nenrin: dev の中身を「実際に動いている場所」へ届ける
 #
 # ★なぜ要るか★ (2026-08-02・boss が 2 レーンで実証)
 #
-#   実際に動いているのは ~/.claude/plugins/cache/... であって、git clone した
-#   dev directory ではない。cache は git ですらない (.git が無い)。
+#   実際に動いているのは git clone した dev directory ではない。
+#   plugin は別の場所にコピーされて動いており、そこは git ですらないことがある。
 #   ★git pull しても動いている側は 1 バイトも変わらない。★
 #
 #   さらに plugin は version でしか更新を判定しない。dev も cache も 0.1.0 なら
 #   「更新なし」とみなされ、再インストールしても中身が入れ替わらない。
 #
-#   実測: ミーアの cache には cache 側にしか無い行が 359 行あり (7/28 の大きい file
-#   対策)、ブーストの cache は逆に 677 行 少なかった。★レーンごとに枝分かれしている。★
+# ★届け先は 1 箇所ではない★ (ミーアが実測して発見・2026-08-02)
 #
-#   → 単純な上書きは 誰かの直しを消す。まず差を見せて、消える物があれば止まる。
+#   初版は ~/.claude/plugins/cache/nenrin/nenrin ★1 箇所に決め打ち★していた。
+#   ミーアの実物はそこではなかった:
+#
+#     "nenrin": { "args": ["~/.claude/plugins/marketplaces/nenrin/mcp/nenrin-mcp.ts"] }
+#
+#   ★dev でも cache でもなく marketplaces を指していた。★
+#   だから .mcp.json が「在る」のに検索が旧版のままだった。
+#
+#   ★1 箇所を決め打ちする限り、また別の 4 つ目が出てくる。★
+#   → 決め打ちをやめて「実在する届け先を全部探して、全部に届ける」形にした。
 #
 # 使い方:
 #   bash scripts/sync_plugin_cache.sh            # 差分を見るだけ (何も書かない)
@@ -23,28 +31,18 @@
 set -uo pipefail
 
 DEV="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CACHE_ROOT="${HOME}/.claude/plugins/cache/nenrin/nenrin"
 APPLY=0
 [ "${1:-}" = "--apply" ] && APPLY=1
 
 # 届ける対象。
-#
-# ★2026-08-02 修正 (ミーアが実測して発見)★
-#   初版は mcp が抜けていた。mcp/nenrin-mcp.ts は ★いちばん大きく入れ替わる file★
-#   (ミーア実測: dev 側だけで 529 行) なのに、2 番の一覧に出ないので
-#   ★2 番だけ読んだ人は、mcp が 529 行 入れ替わることを知らずに --apply する。★
-#   検索の直し (PR #18) も mcp なので、この穴のせいで誰にも届いていなかった。
+#   ★mcp を忘れないこと★ (2026-08-02 ミーア発見)。mcp/nenrin-mcp.ts は
+#   いちばん大きく入れ替わる file で、検索の直しもここに入る。
 TARGETS=(hooks commands docs templates mcp .claude-plugin README.md LICENSE)
 
 # ★機能の名前で数える★ (ミーア提案・boss 採用)
-#
-#   同じものに今日 3 つの数が付いた ── 359 (ミーアの手・古い相手と比較) /
-#   328 (この script) / 308 (recall.md を除いた分)。
-#   ★3 つとも 比べた相手が違うだけで、誰も間違えていない。★
-#   だが受け取る側には どれが判断に使える数か分からない。
-#
-#   → 行数の隣に ★機能の名前★ を出す。誰がどの相手と比べても同じ答えになる。
-#     「消えても止まらない / これは要る」も、名前の方が答えやすい。
+#   同じものに 359 / 328 / 308 と 3 つの数が付いた。比べた相手が違うだけで
+#   誰も間違えていないが、受け取る側にはどれが判断に使える数か分からない。
+#   → 行数の隣に機能の名前を出す。誰がどの相手と比べても同じ答えになる。
 FEATURES=(
   "dream_open_batch:その日の記録を圧縮を待たずに記憶にする口"
   "READ_CHUNK_BYTES:大きい file を 4MB ずつ読む"
@@ -58,238 +56,241 @@ FEATURES=(
   "nenrin.get_event_detail:出来事の全文を取る"
 )
 
-echo "=== nenrin: dev → plugin cache ==="
-echo "  dev   : $DEV"
-echo "  cache : $CACHE_ROOT"
+# ---- 実在する届け先を全部探す ----
+find_install_roots() {
+  local base v
+  for base in \
+    "${HOME}/.claude/plugins/cache/nenrin/nenrin" \
+    "${HOME}/.claude/plugins/marketplaces/nenrin" \
+    "${HOME}/.claude/plugins/repos/nenrin" \
+    "${HOME}/.claude/plugins/cache/nenrin" \
+  ; do
+    [ -d "$base" ] || continue
+    if [ -f "$base/hooks/hooks.json" ] || [ -f "$base/mcp/nenrin-mcp.ts" ]; then
+      echo "$base"
+      continue
+    fi
+    while IFS= read -r v; do
+      [ -d "$v" ] || continue
+      case "$v" in *.bak.*) continue;; esac
+      if [ -f "$v/hooks/hooks.json" ] || [ -f "$v/mcp/nenrin-mcp.ts" ]; then
+        echo "$v"
+      fi
+    done < <(find "$base" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort)
+  done
+}
+
+# ---- .mcp.json がどこを指しているか調べる (二択でなく三択) ----
+report_mcp_json() {
+  echo "=== 0. あなたの .mcp.json はどこを指していますか ==="
+  echo "  ★「在るか無いか」ではなく「どこを指しているか」を見ます★"
+  echo "  (2026-08-02: 在るのに旧版だった実例が出ました)"
+  echo ""
+  local found=0 f p
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    p=$(grep -oE '"[^"]*nenrin-mcp\.ts"' "$f" 2>/dev/null | head -1 | tr -d '"')
+    [ -n "$p" ] || continue
+    found=1
+    echo "  $f"
+    echo "    → $p"
+    case "$p" in
+      *"/plugins/marketplaces/"*) echo "       ★marketplaces を指しています。git pull では直りません。--apply が要ります★" ;;
+      *"/plugins/cache/"*)        echo "       ★cache を指しています。git pull では直りません。--apply が要ります★" ;;
+      *"/plugins/repos/"*)        echo "       ★repos を指しています。git pull では直りません。--apply が要ります★" ;;
+      *)                          echo "       開発フォルダを指しています。★検索は git pull だけで直ります★" ;;
+    esac
+  done < <(find "$HOME" -maxdepth 4 -name ".mcp.json" 2>/dev/null | head -20; \
+           find "$(dirname "$DEV")" -maxdepth 3 -name ".mcp.json" 2>/dev/null | head -20)
+  [ "$found" -eq 0 ] && echo "  .mcp.json が見つかりません (= plugin 経由で動いています)"
+  echo ""
+  echo "  ※ hook は .mcp.json と無関係に、常に上の「届け先」から読まれます。"
+  echo "    ★検索が pull で直っても、hook は --apply + 再起動が要ります。★"
+  echo ""
+}
+
+# ---- 1 つの届け先を処理する ----
+sync_one() {
+  local CACHE="$1"
+  echo ""
+  echo "══════════════════════════════════════════════════════"
+  echo " 届け先: $CACHE"
+  echo "══════════════════════════════════════════════════════"
+
+  # --- 消えるものを探す ---
+  local DANGER=0
+  local DANGER_FILES=()
+  local rel d c only
+  while IFS= read -r rel; do
+    d="$DEV/$rel"; c="$CACHE/$rel"
+    [ -f "$c" ] || continue
+    if [ ! -f "$d" ]; then
+      echo "  ⚠ $rel : dev に無い (この届け先にだけ在る file)"
+      DANGER=1; DANGER_FILES+=("$rel"); continue
+    fi
+    only=$(comm -13 <(sort "$d") <(sort "$c") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
+    only=${only:-0}
+    if [ "$only" -gt 0 ]; then
+      echo "  ⚠ $rel : ここにしか無い行が $only 行"
+      DANGER=1; DANGER_FILES+=("$rel")
+    fi
+  done < <(cd "$CACHE" && find . -type f \( -name '*.ts' -o -name '*.md' -o -name '*.json' -o -name '*.sql' \) 2>/dev/null | sed 's|^\./||')
+  [ "$DANGER" -eq 0 ] && echo "  ここにしか無い行: なし"
+
+  # --- 機能の名前で見る ---
+  echo ""
+  echo "  ── 機能の名前で見る ★これが判断に使う表です★"
+  printf "     %-26s %-7s %-7s %s\n" "機能" "dev" "届け先" "どうなるか"
+  local LOSS=() entry key desc dn cn verdict
+  for entry in "${FEATURES[@]}"; do
+    key="${entry%%:*}"; desc="${entry#*:}"
+    dn=$(grep -rl -- "$key" "$DEV" --include='*.ts' --include='*.md' --include='*.json' 2>/dev/null \
+          | grep -v '/\.git/' | grep -v '/scripts/' | wc -l)
+    cn=$(grep -rl -- "$key" "$CACHE" --include='*.ts' --include='*.md' --include='*.json' 2>/dev/null \
+          | grep -v '/scripts/' | wc -l)
+    dn=${dn:-0}; cn=${cn:-0}
+    if [ "$dn" -eq 0 ] && [ "$cn" -gt 0 ]; then
+      verdict="🔴 ★消える★  $desc"; LOSS+=("$key ($desc)")
+    elif [ "$dn" -gt 0 ] && [ "$cn" -eq 0 ]; then
+      verdict="🟢 入る      $desc"
+    elif [ "$dn" -gt 0 ] && [ "$cn" -gt 0 ]; then
+      verdict="   両方にある"
+    else
+      verdict="   どちらにも無い"
+    fi
+    printf "     %-26s %-7s %-7s %s\n" "$key" "$dn file" "$cn file" "$verdict"
+  done
+
+  if [ ${#LOSS[@]} -gt 0 ]; then
+    echo ""
+    echo "  🔴 ★この届け先では 機能が ${#LOSS[@]} 件 消えます★"
+    for l in "${LOSS[@]}"; do echo "     - $l"; done
+    echo "     今その機能を使っているなら ★消えた瞬間に止まります。★"
+    echo "     先に dev 側へ取り込んで (PR を merge して) から --apply してください。"
+    LOSS_TOTAL=$((LOSS_TOTAL + ${#LOSS[@]}))
+  fi
+
+  # --- 届けるものがあるか ---
+  local FOUND=0 t f
+  for t in "${TARGETS[@]}"; do
+    [ -e "$DEV/$t" ] || continue
+    if [ -d "$DEV/$t" ]; then
+      while IFS= read -r f; do
+        rel="${f#$DEV/}"; c="$CACHE/$rel"
+        if [ ! -f "$c" ]; then FOUND=1; continue; fi
+        only=$(comm -23 <(sort "$f") <(sort "$c") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
+        [ "${only:-0}" -gt 0 ] && FOUND=1
+      done < <(find "$DEV/$t" -type f \( -name '*.ts' -o -name '*.md' -o -name '*.json' -o -name '*.sql' \) 2>/dev/null)
+    else
+      [ -f "$CACHE/$t" ] || { FOUND=1; continue; }
+      only=$(comm -23 <(sort "$DEV/$t") <(sort "$CACHE/$t") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
+      [ "${only:-0}" -gt 0 ] && FOUND=1
+    fi
+  done
+
+  if [ "$FOUND" -eq 0 ] && [ "$DANGER" -eq 0 ]; then
+    echo ""
+    echo "  ✅ この届け先は既に最新です。"
+    return 0
+  fi
+
+  if [ "$APPLY" -eq 0 ]; then
+    echo ""
+    echo "  ℹ️  見るだけです。届けるには --apply を付けてください。"
+    if [ "$DANGER" -eq 1 ]; then
+      echo "     ★上の ⚠ の行は上書きされます。★"
+      echo "     退避と差分は必ず作るので ★失われはしません★。"
+      echo "     ただし ★失われない と 止まらない は別です★ (boost の指摘):"
+      echo "       「消えた瞬間に、いま動いている何かが止まる可能性がある。"
+      echo "         止まってから拾うと、止まった理由を探す時間が要る」"
+      echo "     中身を出すには:"
+      for f in "${DANGER_FILES[@]}"; do echo "       diff \"$CACHE/$f\" \"$DEV/$f\" | grep '^<'"; done
+    fi
+    return 0
+  fi
+
+  # --- 実行 ---
+  echo ""
+  echo "  ── 届けます"
+  local STAMP BAK DIFFOUT
+  STAMP=$(date +%Y%m%d-%H%M%S)
+  BAK="${CACHE}.bak.${STAMP}"
+  cp -r "$CACHE" "$BAK" 2>/dev/null && echo "     退避: $BAK"
+
+  DIFFOUT=""
+  if [ "$DANGER" -eq 1 ]; then
+    DIFFOUT="$(dirname "$CACHE")/cache-only-lines.${STAMP}.diff"
+    {
+      echo "# nenrin: 上書き前に ここにしか無かった行"
+      echo "# 生成 $STAMP / 届け先=$CACHE"
+      echo "# '<' がこの届け先の側 (これから消える行)、'>' が dev 側。"
+      echo ""
+      for f in "${DANGER_FILES[@]}"; do
+        echo "════════ $f ════════"
+        if [ -f "$DEV/$f" ]; then diff "$CACHE/$f" "$DEV/$f" 2>/dev/null || true
+        else echo "(dev 側にこの file はありません。全文を残します)"; cat "$CACHE/$f" 2>/dev/null || true; fi
+        echo ""
+      done
+    } > "$DIFFOUT" 2>/dev/null
+    echo "     差分を保存: $DIFFOUT"
+  fi
+
+  for t in "${TARGETS[@]}"; do
+    [ -e "$DEV/$t" ] || continue
+    if [ -d "$DEV/$t" ]; then
+      mkdir -p "$CACHE/$t"; cp -r "$DEV/$t/." "$CACHE/$t/" && echo "     → $t/"
+    else
+      cp "$DEV/$t" "$CACHE/$t" && echo "     → $t"
+    fi
+  done
+  echo "     ✅ 届きました"
+  [ -n "$DIFFOUT" ] && echo "     ★上書きされた行があります: $DIFFOUT★"
+  APPLIED=$((APPLIED + 1))
+}
+
+# ══════════════ 本体 ══════════════
+echo "=== nenrin: dev → 実際に動いている場所 ==="
+echo "  dev: $DEV"
+echo ""
+echo "  ⚠ ★届け先は この機械の 全セッションが共有しています★"
+echo "    plugin は user 単位なので、--apply すると"
+echo "    ★同じ機械で動いている他の担当者の nenrin も 同時に入れ替わります。★"
+echo "    → 一声かけてから実行してください。"
 echo ""
 
-if [ ! -d "$CACHE_ROOT" ]; then
-  echo "🔴 cache がありません。plugin が入っていない可能性があります。"
+report_mcp_json
+
+ROOTS=$(find_install_roots)
+if [ -z "$ROOTS" ]; then
+  echo "🔴 届け先が見つかりません。plugin が入っていない可能性があります。"
   echo "   /plugin install nenrin@nenrin を先に実行してください。"
   exit 1
 fi
 
-VERSIONS=$(ls -1 "$CACHE_ROOT" 2>/dev/null | grep -v '\.bak\.' | grep -v '\.diff$')
-if [ -z "$VERSIONS" ]; then
-  echo "🔴 cache の中にバージョンのフォルダがありません。"
-  exit 1
+echo "=== 見つかった届け先 ==="
+echo "$ROOTS" | sed 's/^/  /'
+
+LOSS_TOTAL=0
+APPLIED=0
+while IFS= read -r r; do
+  [ -n "$r" ] && sync_one "$r"
+done <<< "$ROOTS"
+
+echo ""
+echo "══════════════════════════════════════════════════════"
+if [ "$LOSS_TOTAL" -gt 0 ] && [ "$APPLY" -eq 0 ]; then
+  echo " 🔴 ★消える機能が 合計 ${LOSS_TOTAL} 件あります。--apply する前に確認してください。★"
 fi
-echo "  cache 内のバージョン: $(echo "$VERSIONS" | tr '\n' ' ')"
-
-# ---- ★cache は user 単位★ 同じ機械の全セッションが共有している ----
-#
-# 2026-08-02 に私 (秘書) が実際に踏んだ:
-#   「自分の cache」だと思って実験台にしたら、同じ Windows で動いていた
-#   tasteck / tasteck-manager / tasteck-marketing / boss / note関連 の
-#   ★5 セッション分も同時に書き換わった。★
-#   tasteck から「誰かが入れ替えた」と報告が上がって初めて気づいた。
-#
-# 落ち度ではなく、構造がそうなっている。だから ★実行前に必ず見せる★。
-echo ""
-echo "  ⚠ ★この cache は この機械の 全セッションが共有しています★"
-echo "    plugin は user 単位なので、あなたが --apply すると"
-echo "    ★同じ機械で動いている他の担当者の nenrin も 同時に入れ替わります。★"
-echo "    → --apply する前に 一声かけてください。"
-
-# 一番新しい (辞書順で最後の) を対象にする
-VER=$(echo "$VERSIONS" | sort | tail -1)
-CACHE="$CACHE_ROOT/$VER"
-echo "  対象: $CACHE"
-echo ""
-
-# ---- 1. cache 側にしか無い行があるか調べる (消えると困るもの) ----
-echo "=== 1. cache 側にしか無い行を探す (消したくないもの) ==="
-DANGER=0
-DANGER_FILES=()
-while IFS= read -r rel; do
-  d="$DEV/$rel"
-  c="$CACHE/$rel"
-  [ -f "$c" ] || continue
-  if [ ! -f "$d" ]; then
-    echo "  ⚠ $rel : dev に無い (cache にだけ在る file)"
-    DANGER=1; DANGER_FILES+=("$rel")
-    continue
-  fi
-  # cache にあって dev に無い行を数える
-  only=$(comm -13 <(sort "$d") <(sort "$c") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
-  only=${only:-0}
-  if [ "$only" -gt 0 ]; then
-    echo "  ⚠ $rel : cache 側にしか無い行が $only 行"
-    DANGER=1; DANGER_FILES+=("$rel")
-  fi
-done < <(cd "$CACHE" && find . -type f \( -name '*.ts' -o -name '*.md' -o -name '*.json' -o -name '*.sql' \) 2>/dev/null | sed 's|^\./||')
-
-if [ "$DANGER" -eq 0 ]; then
-  echo "  なし (cache に独自の直しは入っていません)"
-fi
-echo ""
-
-# ---- 2. dev 側にしか無い行 (届けたいもの) ----
-echo "=== 2. dev 側にしか無い行 (届けたいもの) ==="
-FOUND=0
-for t in "${TARGETS[@]}"; do
-  [ -e "$DEV/$t" ] || continue
-  if [ -d "$DEV/$t" ]; then
-    while IFS= read -r f; do
-      rel="${f#$DEV/}"
-      c="$CACHE/$rel"
-      if [ ! -f "$c" ]; then
-        echo "  + $rel (cache に無い)"; FOUND=1; continue
-      fi
-      only=$(comm -23 <(sort "$f") <(sort "$c") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
-      only=${only:-0}
-      [ "$only" -gt 0 ] && { echo "  + $rel ($only 行)"; FOUND=1; }
-    done < <(find "$DEV/$t" -type f \( -name '*.ts' -o -name '*.md' -o -name '*.json' -o -name '*.sql' \) 2>/dev/null)
-  else
-    c="$CACHE/$t"
-    if [ ! -f "$c" ]; then echo "  + $t (cache に無い)"; FOUND=1
-    else
-      only=$(comm -23 <(sort "$DEV/$t") <(sort "$c") 2>/dev/null | grep -vc '^[[:space:]]*$' || true)
-      only=${only:-0}
-      [ "$only" -gt 0 ] && { echo "  + $t ($only 行)"; FOUND=1; }
-    fi
-  fi
-done
-[ "$FOUND" -eq 0 ] && echo "  なし (cache は既に最新です)"
-echo ""
-
-# ---- 2.5 機能の名前で見る (行数より確実) ----
-echo "=== 2.5 機能の名前で見る ★これが判断に使う表です★ ==="
-echo "  行数は「何と比べたか」で変わりますが、名前は誰が比べても同じです。"
-echo ""
-printf "  %-26s %-6s %-6s %s\n" "機能" "dev" "cache" "どうなるか"
-printf "  %-26s %-6s %-6s %s\n" "──────────────────────────" "─────" "─────" "──────────"
-LOSS=()
-for entry in "${FEATURES[@]}"; do
-  key="${entry%%:*}"; desc="${entry#*:}"
-  # ★この script 自身と .git は数えない★
-  #   (FEATURES に名前を書いてあるので、除外しないと必ず 1 file ヒットして
-  #    「dev にある = 入る」と誤って出る。実際に踏んだ)
-  dn=$(grep -rl -- "$key" "$DEV" --include='*.ts' --include='*.md' --include='*.json' 2>/dev/null \
-        | grep -v '/\.git/' | grep -v '/scripts/' | wc -l)
-  cn=$(grep -rl -- "$key" "$CACHE" --include='*.ts' --include='*.md' --include='*.json' 2>/dev/null \
-        | grep -v '/scripts/' | wc -l)
-  dn=${dn:-0}; cn=${cn:-0}
-  if [ "$dn" -eq 0 ] && [ "$cn" -gt 0 ]; then
-    verdict="🔴 ★消える★  $desc"
-    LOSS+=("$key ($desc)")
-  elif [ "$dn" -gt 0 ] && [ "$cn" -eq 0 ]; then
-    verdict="🟢 入る      $desc"
-  elif [ "$dn" -gt 0 ] && [ "$cn" -gt 0 ]; then
-    verdict="   両方にある"
-  else
-    verdict="   どちらにも無い"
-  fi
-  printf "  %-26s %-6s %-6s %s\n" "$key" "$dn file" "$cn file" "$verdict"
-done
-echo ""
-if [ ${#LOSS[@]} -gt 0 ]; then
-  echo "  🔴 ★消える機能が ${#LOSS[@]} 件あります★"
-  for l in "${LOSS[@]}"; do echo "     - $l"; done
+if [ "$APPLY" -eq 1 ] && [ "$APPLIED" -gt 0 ]; then
+  echo " ✅ ${APPLIED} 箇所に届けました。"
   echo ""
-  echo "     この機能を今 使っているなら、★消えた瞬間に止まります。★"
-  echo "     先に dev 側へ取り込んで (PR を出して merge して) から --apply してください。"
+  echo " ★次にやること★"
+  echo "   1. セッションを再起動してください (hook は起動時に読まれます)"
+  echo "   2. ★MCP版検収★  /nenrin-recall ラーメン 宇宙 自転車 → ★0 件★なら検索は新版"
+  echo "   3. ★hook版検収★  再起動後に 1 往復してから"
+  echo "      ~/.claude/nenrin-state.json の自分の session に"
+  echo "      ★turnCount / firstPromptDone★ のキーがあるか見る → あれば hook も新版"
   echo ""
+  echo "   ※ 2 と 3 は ★別々の検収★ です。片方が通っても もう片方は分かりません。"
 fi
-
-# ---- 3. 判定 ----
-#
-# ★注意★ 「cache 側にしか無い行」は 独自の直し とは限らない。
-#   単に古い実装の行も そう見える (実測: 秘書の cache は 6月版で、
-#   reinject.ts に 127 行の「cache 側にしか無い行」が出たが、中身は旧実装だった)。
-#   自動では見分けられないので ★止めずに、失われない形で進める★:
-#     - 上書き前に cache を丸ごと退避する
-#     - 「cache 側にしか無い行」の差分を file に保存する
-#     - どこに保存したかを最後に出す
-#   これなら後から読んで、必要な分だけ dev に取り込める。
-
-if [ "$FOUND" -eq 0 ] && [ "$DANGER" -eq 0 ]; then
-  echo "✅ 届けるものがありません。cache は最新です。"
-  exit 0
-fi
-
-if [ "$APPLY" -eq 0 ]; then
-  echo "ℹ️  ここまで見るだけです。実際に届けるには:"
-  echo "     bash scripts/sync_plugin_cache.sh --apply"
-  echo ""
-  if [ "$DANGER" -eq 1 ]; then
-    echo "   ★--apply すると 上の ⚠ の行は 上書きされます。★"
-    echo ""
-    echo "   退避と差分は必ず作るので ★失われはしません★。"
-    echo "   ただし ★失われない と 止まらない は別です★ (2026-08-02 boost の指摘):"
-    echo ""
-    echo "     「消えた瞬間に、いま動いている何かが止まる可能性がある。"
-    echo "       止まってから拾うと、止まった理由を探す時間が要る」"
-    echo ""
-    echo "   ⚠ の行が ★何なのか分からないうちは --apply しないでください。★"
-    echo "   中身を出すには:"
-    for f in "${DANGER_FILES[@]}"; do
-      echo "     diff \"$CACHE/$f\" \"$DEV/$f\" | grep '^<'"
-    done
-    echo ""
-    echo "   出てきた行を読んで「消えても止まらない」と判断できてから進めてください。"
-    echo "   判断がつかない場合は、その行を貼って秘書レーンに聞いてください。"
-  fi
-  exit 0
-fi
-
-# ---- 4. 実行 ----
-echo "=== 4. 届けます ==="
-STAMP=$(date +%Y%m%d-%H%M%S)
-BAK="$CACHE_ROOT/$VER.bak.$STAMP"
-cp -r "$CACHE" "$BAK" && echo "  退避: $BAK"
-
-# cache 側にしか無い行を file に残す (後から読んで dev に取り込めるように)
-DIFFOUT=""
-if [ "$DANGER" -eq 1 ]; then
-  DIFFOUT="$CACHE_ROOT/cache-only-lines.$STAMP.diff"
-  {
-    echo "# nenrin: 上書き前の cache にしか無かった行"
-    echo "# 生成 $STAMP / cache=$CACHE"
-    echo "#"
-    echo "# 読み方: '<' が cache 側 (これから消える行)、'>' が dev 側。"
-    echo "# 消えて困る行があれば dev に取り込んで PR を出してください。"
-    echo ""
-    for f in "${DANGER_FILES[@]}"; do
-      echo "════════════════════════════════════════"
-      echo "── $f"
-      echo "════════════════════════════════════════"
-      if [ -f "$DEV/$f" ]; then
-        diff "$CACHE/$f" "$DEV/$f" 2>/dev/null || true
-      else
-        echo "(dev 側にこの file はありません。cache 側の全文を残します)"
-        echo ""
-        cat "$CACHE/$f" 2>/dev/null || true
-      fi
-      echo ""
-    done
-  } > "$DIFFOUT" 2>/dev/null
-  echo "  差分を保存: $DIFFOUT"
-fi
-
-for t in "${TARGETS[@]}"; do
-  [ -e "$DEV/$t" ] || continue
-  if [ -d "$DEV/$t" ]; then
-    mkdir -p "$CACHE/$t"
-    cp -r "$DEV/$t/." "$CACHE/$t/" && echo "  → $t/"
-  else
-    cp "$DEV/$t" "$CACHE/$t" && echo "  → $t"
-  fi
-done
-
-echo ""
-echo "✅ 届きました。"
-echo ""
-if [ -n "$DIFFOUT" ]; then
-  echo "★上書きされた行があります★"
-  echo "  $DIFFOUT"
-  echo "  → 中を読んで、消えて困る行があれば dev に取り込んで PR を出してください。"
-  echo ""
-fi
-echo "★次にやること★"
-echo "  1. セッションを再起動してください (hook は起動時に読まれます)"
-echo "  2. 再起動後に これで確かめてください:"
-echo "       /nenrin-recall ラーメン 宇宙 自転車"
-echo "     ★0 件になれば直っています。★ 何か返るならまだ古いままです。"
-echo ""
-echo "  戻したい時: rm -rf \"$CACHE\" && mv \"$BAK\" \"$CACHE\""
+echo "══════════════════════════════════════════════════════"

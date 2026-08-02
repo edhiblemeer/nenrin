@@ -834,6 +834,50 @@ function query_terms_for_report(query: string): string[] {
     .filter((t) => t.length > 0);
 }
 
+/**
+ * ★2026-08-02 追加★ 引いた memory の frequency_count を +1 する。
+ *
+ * ★なぜ要るか★ (boss が実測して発見・秘書が全レーンで裏を取った):
+ *
+ *   旧実装は「dreaming の時に AI が reasoning_trace へ `references: <uuid>` と
+ *   書いた場合だけ」+1 していた。★書き忘れると永久に 0 のまま。★
+ *   私 (秘書) も 2026-08-01 の dreaming で書き忘れた。
+ *
+ *   実測 (2026-08-02 15:10・全レーン):
+ *     boss             8 本中 7 本が 0 (88%)  最大 1
+ *     秘書            56 本中 51 本が 0 (91%)  最大 5
+ *     tasteck-manager 84 本中 76 本が 0 (90%)  最大 2
+ *     _hub             6 本中 6 本が 0 (100%) 最大 0
+ *
+ *   ⇒ ★recall_by_frequency が「よく参照される順」でなく「実質 新しい順」だった。★
+ *     boss:「frequency_count は 8本中7本が 0。よく参照される順になっていません」
+ *
+ * ★直し方: 引いたら +1 する。★
+ *   人が書くのを待たず、道具が数える。使えば使うほど育つ。
+ *   (今日ずっと出ている「人が守る形は いつか破られる」の適用)
+ *
+ * 副作用を避けるため:
+ *   ・失敗しても本業を止めない
+ *   ・selftest からは呼ばない (自己診断で数が動くと、診断が対象を変えてしまう)
+ */
+function bumpRecalled(
+  db: ReturnType<typeof openDB> extends Promise<infer T> ? T : never,
+  rows: unknown[],
+): void {
+  try {
+    const uuids = rows
+      .map((r) => (r as { memory_uuid?: string }).memory_uuid)
+      .filter((x): x is string => typeof x === "string" && x.length > 0);
+    if (!uuids.length) return;
+    const stmt = db.prepare(
+      `UPDATE memories SET frequency_count = frequency_count + 1 WHERE memory_uuid = ?`,
+    );
+    for (const u of uuids) stmt.run(u);
+  } catch {
+    // 数えられなくても引けた方が大事。黙って諦める
+  }
+}
+
 async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
   const limit = Math.max(1, Math.min(50, args.limit ?? 5));
   const intent = args.intent ?? "current_state";
@@ -1082,6 +1126,7 @@ async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
       return out;
     });
 
+    bumpRecalled(db, hits);   // ★引いたら数える★
     return { hits };
   } finally {
     db.close();
@@ -1119,6 +1164,7 @@ async function toolRecallByEntity(
         .all(args.entity_type, args.name);
       return { hits: [], suggested_canonical: suggested };
     }
+    bumpRecalled(db, rows);   // ★引いたら数える★
     return { hits: rows };
   } finally {
     db.close();
@@ -1196,6 +1242,7 @@ async function toolRecallByTopic(
         )
         .all(pattern, limit);
     }
+    bumpRecalled(db, rows);   // ★引いたら数える★
     return { hits: rows };
   } finally {
     db.close();
@@ -1329,6 +1376,7 @@ async function toolRecallByLabel(
     }
 
     const hits = [...rows, ...extra].slice(0, limit);
+    bumpRecalled(db, hits);   // ★引いたら数える★
     const out: Record<string, unknown> = { hits };
     if (matchedAsColumn.length) {
       out.matched_as_column = matchedAsColumn;
@@ -1386,6 +1434,7 @@ async function toolRecallByFrequency(
          LIMIT ?`,
       )
       .all(...params);
+    bumpRecalled(db, rows);   // ★引いたら数える★
     return { hits: rows, window, top_n: topN };
   } finally {
     db.close();
@@ -2082,6 +2131,7 @@ async function toolRecent(
     const rows = args.memory_type
       ? stmt.all(args.memory_type, limit)
       : stmt.all(limit);
+    bumpRecalled(db, rows);   // ★引いたら数える★
     return { hits: rows };
   } finally {
     db.close();

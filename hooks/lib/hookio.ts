@@ -48,6 +48,25 @@ export type SessionState = {
   turnCount?: number;
   /** v4 M3: 最後に turn reminder を出した turn 番号 */
   lastTurnReminderTurn?: number;
+  /**
+   * ★2026-08-02 追加★ 最後に「紙が伸びたので記憶にしてください」と促した時点の
+   * 紙の大きさ (bytes)。
+   *
+   * ★なぜ紙の量で見るか★ (代表 2026-08-02 19:45):
+   *   「ドリーミング作業ってさ、1日一回でも、コンパクト回数でもなく
+   *     テキスト量や紙の量によって自発的にやった方が良くない?
+   *     じゃないと1日の途中でも必要になる」
+   *
+   *   実測 (同日 19:47・秘書の席):
+   *     今日の紙        27,996 bytes
+   *     記憶に入った分  11,259 bytes
+   *     ★差 16,737 bytes が まだ記憶になっていない★
+   *
+   *   dreaming は SessionStart でしか走らない = ★1 日の途中で書いた分が入らない★。
+   *   今日 秘書は 8 ブロック書いたが、記憶になったのは翌日だった。
+   *   その間「記憶に無い」が何度も起きた。
+   */
+  lastDreamPromptBytes?: number;
 };
 
 export type NenrinState = {

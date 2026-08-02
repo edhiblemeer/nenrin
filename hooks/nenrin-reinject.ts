@@ -21,9 +21,10 @@
  * Portable: 絶対パス非依存。state は ~/.claude/nenrin-state.json。
  */
 
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { readHookInput, loadState, saveState, sessionOf } from "./lib/hookio.ts";
+import type { SessionState } from "./lib/hookio.ts";
 import { estimateTokens } from "./lib/tokens.ts";
 import { today, inboxPath } from "./lib/paths.ts";
 import { openDB, dbPath } from "./lib/db.ts";
@@ -174,6 +175,64 @@ function checkpointPrompt(threshold: number, cwd: string): string {
  *   走っていれば何も出さない。静かなのが正常。
  */
 const STALE_DREAM_DAYS = parseInt(process.env.NENRIN_STALE_DREAM_DAYS ?? "2", 10);
+
+/**
+ * ★2026-08-02 追加★ 紙が伸びたら「記憶にしてください」と促す。
+ *
+ * ★なぜ紙の量で見るか★ (代表 2026-08-02 19:45):
+ *   「ドリーミング作業ってさ、1日一回でも、コンパクト回数でもなく
+ *     テキスト量や紙の量によって自発的にやった方が良くない?
+ *     ★じゃないと1日の途中でも必要になる★」
+ *
+ *   dreaming は SessionStart でしか走らない = ★1 日の途中で書いた分が入らない。★
+ *
+ *   実測 (同日 19:47・秘書の席):
+ *     今日の紙        27,996 bytes
+ *     記憶に入った分  11,259 bytes
+ *     ★差 16,737 bytes が まだ記憶になっていない★
+ *
+ *   秘書は 8/1 に 8 ブロック書いたが、記憶になったのは翌日だった。
+ *   その間「記憶に無い」が何度も起きている。
+ *
+ * ★なぜ transcript の量でなく紙 (inbox) の量か★:
+ *   dreaming が読むのは紙であって transcript ではない。
+ *   transcript が伸びても紙に書いていなければ、走らせても何も入らない。
+ *   ⇒ 「入るものが在る」ことを条件にする。
+ *
+ * ★促すだけで、走らせない★:
+ *   dreaming は AI が中身を読んで分類する必要があり、hook からは実行できない。
+ *   hook にできるのは「今 走らせる価値がある」と伝えるところまで。
+ */
+const DREAM_PAPER_BYTES = parseInt(process.env.NENRIN_DREAM_PAPER_BYTES ?? "8000", 10);
+
+async function paperGrewPrompt(cwd: string, s: SessionState): Promise<string | null> {
+  try {
+    const p = inboxPath(cwd);
+    if (!existsSync(p)) return null;
+    const now = statSync(p).size;
+
+    // 初回は基準を置くだけ (起動直後に鳴らさない)
+    if (s.lastDreamPromptBytes === undefined) {
+      s.lastDreamPromptBytes = now;
+      return null;
+    }
+    const grew = now - s.lastDreamPromptBytes;
+    if (grew < DREAM_PAPER_BYTES) return null;
+
+    s.lastDreamPromptBytes = now;
+    const kb = (grew / 1000).toFixed(1);
+    return (
+      `🌳 [nenrin] ★紙が ${kb}KB 伸びました。いま記憶にしておきませんか。★\n` +
+      "   夜まで待つと、この会話が終わった時点で入らないものが出ます。\n" +
+      "   1. nenrin.dream_open_batch({note: \"なぜ今 開けたか\"})\n" +
+      "   2. nenrin.dream_get_batch({batch_id}) で中身を読む\n" +
+      "   3. nenrin.dream_commit({batch_id, memories}) で記憶にする\n" +
+      "   ※ 抽出できるものが無ければ memories:[] で commit して構いません。"
+    );
+  } catch {
+    return null; // 出せなくても本業を止めない
+  }
+}
 
 async function staleDreamingWarning(cwd: string): Promise<string | null> {
   try {
@@ -361,6 +420,17 @@ async function main() {
     if (s.lastInjectTokens === undefined) {
       s.lastInjectTokens = tokens;
       s.lastCheckpointTokens = tokens;
+      // ★2026-08-02 修正★ 紙の基準もここで置く。
+      //   この return は transcript の基準を置くためのものだが、
+      //   ★紙の判定まで巻き込んで飛ばしていた。★
+      //   紙は transcript とは別の量なので、ここで基準だけ置いて次から測る。
+      //   (実測: 閾値 8,000 を超えても促しが出ず、この return が原因だった)
+      try {
+        const ip = inboxPath(cwd);
+        if (existsSync(ip)) s.lastDreamPromptBytes = statSync(ip).size;
+      } catch {
+        /* 置けなくても本業を止めない */
+      }
       saveState(state);
       return;
     }
@@ -408,6 +478,12 @@ async function main() {
       if (stale) out.push(stale);
       s.firstPromptDone = true;
     }
+
+    // ★2026-08-02 追加★ 紙が伸びたら記憶にするよう促す (代表提案)
+    //   1 日 1 回でも compact 回数でもなく ★紙の量★ で見る。
+    //   夜まで待つと、その会話が終わった時点で入らないものが出るため。
+    const grew = await paperGrewPrompt(cwd, s);
+    if (grew) out.push(grew);
 
     // v4 M3: N turn ごとに memory 見直し reminder
     s.turnCount = (s.turnCount ?? 0) + 1;

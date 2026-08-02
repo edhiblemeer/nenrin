@@ -219,6 +219,47 @@ const TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: "nenrin.list_missing_topic",
+    description:
+      "★見出し (topic) が空の memory を返す。★ v3 以前に作られた memory は topic 列を持たないため、recall_by_topic / search が語で当たらず「重要度順に並べるだけ」の動きになる。この tool で対象を読み、あなたが 1 keyword (日本語) を決めて nenrin.backfill_topic で書き戻す。DB を手で書かせないための口。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 30 },
+        include_detail: {
+          type: "boolean",
+          default: false,
+          description: "true で detail (全文) も返す。判断に迷う時だけ使う (context を食う)。",
+        },
+      },
+    },
+  },
+  {
+    name: "nenrin.backfill_topic",
+    description:
+      "★見出し (topic) が空の memory に、後から topic を書き戻す。★ nenrin.list_missing_topic で読んだ内容から あなたが決めた 1 keyword (日本語) を渡す。既に topic がある memory は ★上書きしない★ (skipped に計上)。topics 表にも同時登録するので recall_by_topic で引けるようになる。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignments: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              memory_uuid: { type: "string" },
+              topic: {
+                type: "string",
+                description: "1 keyword (日本語)。話題の主軸。既存 memory の topic と表記を揃えること。",
+              },
+            },
+            required: ["memory_uuid", "topic"],
+          },
+        },
+      },
+      required: ["assignments"],
+    },
+  },
+  {
     name: "nenrin.dream_open_batch",
     description:
       "今日の日付で、書き込み用の batch を1つ 開ける (status='partial')。" +
@@ -328,6 +369,11 @@ const TOOL_SPECS: ToolSpec[] = [
               reasoning_trace: {
                 type: "string",
                 description: "なぜこの分類にしたかの短い説明 (デバッグ性)",
+              },
+              source_event_id: {
+                type: "integer",
+                description:
+                  "この記憶を取り出した event の id。★次に同じ batch を開いたとき、分類済みかどうかを機械で見分けるために使います（空だと見分けられません）。★",
               },
             },
             required: ["memory_type", "content", "importance_level"],
@@ -459,22 +505,114 @@ function ftsSearch(
   limit: number,
 ): Array<{ rowid: number; memory_uuid: string }> {
   if (query.trim().length < 3) return [];
-  // FTS5 特殊文字を quotes で escape (シンプルに全体をフレーズ化)
-  const q = `"${query.replace(/"/g, '""')}"`;
-  try {
-    return db
-      .prepare(
-        `SELECT m.rowid, m.memory_uuid
-         FROM memories_fts f JOIN memories m ON f.rowid = m.rowid
-         WHERE memories_fts MATCH ?
-         ORDER BY bm25(memories_fts)
-         LIMIT ?`,
-      )
-      .all(q, limit) as Array<{ rowid: number; memory_uuid: string }>;
-  } catch {
-    // FTS5 syntax error 等 → 空で返して他軸に任せる
-    return [];
+
+  // ★2026-08-02 修正 (meer + boost が別々に実測して発見)★
+  //
+  //   旧実装は クエリ全体を 1 つのフレーズにしていた:  `"${query}"`
+  //   → 「残量 口 GraphQL」を ★その並びの文字列★ として探すので、当然 0 件。
+  //     meer の「残量」の記憶に 残量 が何度も入っていても当たらない。
+  //
+  //   FTS5 が常に 0 件を返すと、search は recency と importance だけで
+  //   候補を埋める。その 2 軸は ★語と無関係な順序★ なので、
+  //   ★どんな語で引いても同じ順・同じ点数が返る。★
+  //
+  //   boost の実測:  「失敗 対策 誤り」/「試験 テスト 入るか」/
+  //                「ラーメン 宇宙 自転車」→ ★すべて同じ 10 件・点数まで同じ★
+  //   meer の実測:  返った 3 件の点数 0.0246 / 0.0242 / 0.0238 = ほぼ横並び
+  //
+  //   件数は返るので、返り値からは壊れていると分からない。4 レーンが 6 日 気づかなかった。
+  //
+  //   → ★空白で分割し、語ごとの OR にする。★
+  //     日本語は分かち書きしないので AND だと厳しすぎる。OR で候補を取り、
+  //     順位付けは bm25 に任せる (複数語が当たる記憶ほど上位に来る)。
+  const raw = query
+    .trim()
+    .split(/[\s　]+/)
+    .filter((t) => t.length > 0);
+  if (!raw.length) return [];
+
+  // ★2026-08-02 第 2 の発見★ trigram 索引は ★3 文字未満の語を検索できない。★
+  //
+  //   実測 (秘書 DB):
+  //     MATCH '"広告"'       (2 文字) → ★0 件★
+  //     MATCH '"インスタ広告"' (6 文字) →  4 件
+  //   LIKE '%広告%' では 3 件以上ヒットするので、記憶自体は存在する。
+  //
+  //   日本語は 2 文字の語が非常に多い (広告 / 予算 / 停電 / 復旧 / 記憶 / 検索 …)。
+  //   ★つまり日本語での検索がほぼ機能していなかった。★
+  //   trigram は「3 文字の並び」で索引を作る仕様なので、これは実装の穴ではなく
+  //   tokenizer の制約。回避はクエリ側でやる。
+  //
+  //   → 3 文字以上は FTS5 (速い・bm25 で順位が付く)、
+  //     2 文字以下は LIKE で補い、両者を統合する。
+  const ftsTerms = raw.filter((t) => t.length >= 3);
+  const shortTerms = raw.filter((t) => t.length < 3);
+
+  const out: Array<{ rowid: number; memory_uuid: string }> = [];
+  const seen = new Set<string>();
+  const push = (rows: Array<{ rowid: number; memory_uuid: string }>) => {
+    for (const r of rows) {
+      if (seen.has(r.memory_uuid)) continue;
+      seen.add(r.memory_uuid);
+      out.push(r);
+    }
+  };
+
+  // 3 文字以上: FTS5 で OR 検索。bm25 順なので複数語が当たる記憶ほど上位に来る
+  if (ftsTerms.length) {
+    const q = ftsTerms.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
+    try {
+      push(
+        db
+          .prepare(
+            `SELECT m.rowid, m.memory_uuid
+             FROM memories_fts f JOIN memories m ON f.rowid = m.rowid
+             WHERE memories_fts MATCH ?
+             ORDER BY bm25(memories_fts)
+             LIMIT ?`,
+          )
+          .all(q, limit) as Array<{ rowid: number; memory_uuid: string }>,
+      );
+    } catch {
+      // FTS5 syntax error 等 → この軸は諦めて短語側に任せる
+    }
   }
+
+  // 2 文字以下: LIKE で補完。索引が効かないので遅いが、
+  // memory は project ローカルで数百件規模なので実用上問題にならない。
+  if (shortTerms.length && out.length < limit) {
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    const targets = ["content", "summary", "detail", "topic"].filter((c) => cols.has(c));
+    if (targets.length) {
+      const per = shortTerms.map(
+        () => `(${targets.map((c) => `${c} LIKE ?`).join(" OR ")})`,
+      );
+      const params: unknown[] = [];
+      for (const t of shortTerms) {
+        for (const _ of targets) params.push(`%${t}%`);
+      }
+      params.push(limit);
+      try {
+        push(
+          db
+            .prepare(
+              `SELECT rowid, memory_uuid FROM memories
+                WHERE ${per.join(" OR ")}
+                ORDER BY occurred_at DESC LIMIT ?`,
+            )
+            .all(...params) as Array<{ rowid: number; memory_uuid: string }>,
+        );
+      } catch {
+        // ここで落ちても呼び出し側は 0 件として扱えるので握りつぶす
+      }
+    }
+  }
+
+  return out.slice(0, limit);
 }
 
 /** filter に合致する memory_uuid の集合を返す (無ければ null = 全 memory OK) */
@@ -547,6 +685,14 @@ function applyFilter(
   return new Set(rows.map((r) => r.memory_uuid));
 }
 
+/** 0 件時の報告用に、実際に検索へ渡した語を分解して返す (利用者が誤字に気づける) */
+function query_terms_for_report(query: string): string[] {
+  return query
+    .trim()
+    .split(/[\s　]+/)
+    .filter((t) => t.length > 0);
+}
+
 async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
   const limit = Math.max(1, Math.min(50, args.limit ?? 5));
   const intent = args.intent ?? "current_state";
@@ -610,11 +756,20 @@ async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
     const impRank = rankMap(impRows);
 
     // RRF 合算
-    const candidates = new Set<string>([
-      ...semRank.keys(),
-      ...recRank.keys(),
-      ...impRank.keys(),
-    ]);
+    //
+    // ★2026-08-02 修正★ 旧実装は 3 軸の ★和集合★ を候補にしていた。
+    //   FTS5 が 0 件でも recency (新しい順 200 件) と importance (重要度順 200 件) が
+    //   候補を埋めるので、★必ず何かが返り「記録に無い」と判定できなかった。★
+    //
+    //   meer の指摘がここを突いている:
+    //     「引いて出てこなかった」を「記録が無い」と読むと間違えます
+    //      ⇒ 同じ形で「無い」と判断している所が他にもあるかもしれません
+    //
+    //   search は ★語で探す道具★ なので、語で当たったものを候補の必須条件にする。
+    //   recency / importance は「その中での順位付け」に使う (候補は増やさない)。
+    //   語で 0 件なら hits: [] を返し、fallback に最近のものを別枠で載せる。
+    //   → 呼び出し側が「hits が空 = その語では記録に無い」と判定できるようになる。
+    const candidates = new Set<string>(semRank.keys());
 
     type Scored = {
       memory_uuid: string;
@@ -662,9 +817,56 @@ async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
            FROM memories ORDER BY occurred_at DESC LIMIT ?`,
         )
         .all(limit);
+
+      // ★2026-08-02 追加★ 「なぜ 0 件だったか」を切り分けられる材料を返す。
+      //   meer の指摘:「引いて出てこなかった」を「記録が無い」と読むと間違える。
+      //   0 件には少なくとも 3 つの原因があり、返り値から区別できないと誤判定する。
+      const total = (db.prepare(`SELECT COUNT(*) AS n FROM memories`).get() as { n: number }).n;
+      const ftsRows = (
+        db.prepare(`SELECT COUNT(*) AS n FROM memories_fts`).get() as { n: number } | undefined
+      )?.n ?? 0;
+      const cols = new Set(
+        (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+          (r) => r.name,
+        ),
+      );
+      const missingTopic = cols.has("topic")
+        ? (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS n FROM memories WHERE (topic IS NULL OR topic = '') AND is_superseded = 0`,
+              )
+              .get() as { n: number }
+          ).n
+        : null;
+
+      let why: string;
+      if (total === 0) {
+        why = "この project にはまだ memory が 1 件もありません (dreaming が走っていない可能性)";
+      } else if (ftsRows === 0) {
+        why =
+          "★検索用の索引が空です。★ memory はあるのに索引に入っていません。schema migration が通っていない可能性があります (git pull して 1 度 hook を発火させてください)";
+      } else if (args.filter && Object.keys(args.filter).length > 0) {
+        why =
+          "語では当たりませんでした。filter を外して もう一度試すと当たる場合があります";
+      } else {
+        why =
+          "★語では当たりませんでした。= その語では記録に無い、と判定して構いません。★ " +
+          "別の言い回しでも 0 件なら、本当に記録がありません";
+      }
+
       return {
         hits: [],
+        searched_terms: query_terms_for_report(args.query),
+        why_zero: why,
+        diagnostics: {
+          total_memories: total,
+          fts_indexed_rows: ftsRows,
+          memories_missing_topic: missingTopic,
+        },
         fallback: fbRows,
+        fallback_note:
+          "★fallback は「語で当たったもの」ではありません。★ 単に新しい順の一覧です。hits が空なら その語では見つからなかった、と読んでください",
         relaxed_conditions: ["all filters removed, ordered by recency"],
       };
     }
@@ -879,86 +1081,6 @@ async function toolRecallByLabel(
   }
 }
 
-/**
- * 書き込み用の batch を1つ 開ける。
- *
- * 🔴 なぜ足したか (2026-07-30・代表の指示)
- *   代表「プログラム修正して良いし、私の提案では compact n回数ごとに作成してもよいのでは？」
- *   その前に困っていたのは回数ではなく ★自分から1つ 開けられないこと★ だった。
- *   剪定した年輪18本を DB へ移そうとして、その日の batch が既に done で入らなかった。
- *
- * 設計の理由（触らなかったものを書いておく）
- *   ・既存の hook / dream_commit には★1文字も触っていない★。純粋な追加。
- *   ・UNIQUE (batch_date, classifier_version, projection_version) を避けるため
- *     batch_date に時刻の印を付ける (例 "2026-07-30/manual-1240")。
- *     ★version は変えない★ — 変えると、後から version で絞る仕組みが出来たときに
- *     この batch の記憶だけが外れる。日付の方は表示と並べ替えにしか使われていない (実測)。
- *   ・status='partial' で開ける → 既存の dream_commit がそのまま使える (改造不要)。
- *   ・events は 0件。inbox の取り込みではないので、dream_get_batch を通す必要が無い。
- */
-async function toolDreamOpenBatch(
-  cwd: string,
-  args: { note: string },
-): Promise<unknown> {
-  const db = await openDB(cwd);
-  try {
-    const now = Date.now();
-    const jst = new Date(now + 9 * 3600 * 1000);
-    const ymd = jst.toISOString().slice(0, 10);
-    const hm =
-      String(jst.getUTCHours()).padStart(2, "0") +
-      String(jst.getUTCMinutes()).padStart(2, "0");
-    const batchDate = `${ymd}/manual-${hm}`;
-    const promptHash = contentHash(`nenrin-open-batch:${batchDate}:${args.note}`);
-
-    const existing = db
-      .prepare(
-        `SELECT id, status FROM dreaming_batches
-         WHERE batch_date = ? AND classifier_version = ? AND projection_version = ?`,
-      )
-      .get(batchDate, CLASSIFIER_VERSION, PROJECTION_VERSION) as
-      | { id: number; status: string }
-      | undefined;
-    if (existing) {
-      return {
-        batch_id: existing.id,
-        batch_date: batchDate,
-        status: existing.status,
-        reused: true,
-        note: "同じ分に既に開けてあります。status が partial ならそのまま commit できます",
-      };
-    }
-
-    const info = db
-      .prepare(
-        `INSERT INTO dreaming_batches
-           (batch_date, started_at, ended_at, events_processed, memories_generated,
-            classifier_version, projection_version, model_id, prompt_hash,
-            input_tokens, output_tokens, status, notes)
-         VALUES (?, ?, NULL, 0, 0, ?, ?, 'manual-open', ?, NULL, NULL, 'partial', ?)`,
-      )
-      .run(
-        batchDate,
-        now,
-        CLASSIFIER_VERSION,
-        PROJECTION_VERSION,
-        promptHash,
-        args.note,
-      );
-
-    return {
-      batch_id: Number(info.lastInsertRowid),
-      batch_date: batchDate,
-      status: "partial",
-      reused: false,
-      warning:
-        "開けたまま放置すると partial が残り続けます。この会話のうちに commit してください",
-    };
-  } finally {
-    db.close();
-  }
-}
-
 async function toolRecallByFrequency(
   cwd: string,
   args: {
@@ -1029,6 +1151,264 @@ async function toolGetEventDetail(
   }
 }
 
+/**
+ * ★2026-08-02 追加★ 見出し (topic) が空の memory を読む口。
+ *
+ * ★なぜ要るか★ (boss 経由・boost の実測で発覚):
+ *   v3 以前に作られた memory は topic 列を持たない。実測 boost VPS = 51 件中 14 件しか
+ *   topic が入っておらず、残り 37 件は ★どんな語で引いても当たらない★。
+ *   その結果 search は「重要度順に並べる道具」に退化し、
+ *   ★「失敗 対策 誤り」でも「ラーメン 宇宙 自転車」でも同じ 10 件が同じ点数で返った。★
+ *
+ *   壊れていること自体は返り値からは分からない (件数は返るので)。
+ *   4 レーンが 6 日 気づかなかった。★静かに壊れる★ 典型。
+ *
+ * ★なぜ DB 直書きでなく tool にするか★:
+ *   各レーンには「DB を手で書かない」を規律として課している (boss が課した)。
+ *   規律を守らせたいなら ★道具の側に口を用意する★ のが筋で、
+ *   「例外的に手で書いていい」を作ると規律が崩れる。
+ */
+async function toolListMissingTopic(
+  cwd: string,
+  args: { limit?: number; include_detail?: boolean },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    if (!cols.has("topic")) {
+      return {
+        error:
+          "この DB は topic 列を持っていません (v3 以前)。先に nenrin を最新にして 1 度 hook を発火させ、schema migration を通してください。",
+        hint: "cd <あなたの nenrin> && git pull",
+      };
+    }
+
+    const limit = Math.min(Math.max(args.limit ?? 30, 1), 100);
+    const detail = args.include_detail === true;
+    const sel = detail
+      ? `memory_uuid, memory_type, content, summary, detail, importance_level, occurred_at, batch_id`
+      : `memory_uuid, memory_type, content, summary, importance_level, occurred_at, batch_id`;
+
+    const rows = db
+      .prepare(
+        `SELECT ${sel} FROM memories
+          WHERE (topic IS NULL OR topic = '')
+            AND is_superseded = 0
+          ORDER BY importance_level = 'critical' DESC,
+                   importance_level = 'high' DESC,
+                   occurred_at DESC
+          LIMIT ?`,
+      )
+      .all(limit);
+
+    const total = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM memories WHERE (topic IS NULL OR topic = '') AND is_superseded = 0`,
+        )
+        .get() as { n: number }
+    ).n;
+
+    // 既に使われている topic の一覧。表記を揃えるために出す
+    // (「広告」と「meer広告」が混ざると、どちらでも当たらなくなる)
+    const existing = (
+      db
+        .prepare(
+          `SELECT topic, COUNT(*) AS n FROM memories
+            WHERE topic IS NOT NULL AND topic != ''
+            GROUP BY topic ORDER BY n DESC LIMIT 30`,
+        )
+        .all() as Array<{ topic: string; n: number }>
+    ).map((r) => `${r.topic} (${r.n})`);
+
+    return {
+      missing_total: total,
+      returned: rows.length,
+      memories: rows,
+      existing_topics: existing,
+      guidance:
+        "各 memory の content / summary を読み、1 keyword (日本語) の見出しを決めて " +
+        "nenrin.backfill_topic({assignments:[{memory_uuid, topic}, ...]}) に渡してください。\n" +
+        "★existing_topics に近い話題があれば、その表記に合わせること。★ " +
+        "「広告」と「meer広告」のように揺れると、どちらの語でも引けなくなります。\n" +
+        "見出しは「あとで自分がこの記憶を探す時に打つ語」を選んでください。分類名ではありません。",
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * ★2026-08-02 追加★ 決めた見出しを書き戻す口。
+ *
+ * 既に topic がある memory は ★上書きしない★。
+ * 後から入れるのは「空を埋める」操作であって「決め直す」操作ではないため。
+ * (決め直したいなら dreaming で作り直す方が、経緯が残って正しい)
+ */
+async function toolBackfillTopic(
+  cwd: string,
+  args: { assignments: Array<{ memory_uuid: string; topic: string }> },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    );
+    if (!cols.has("topic")) {
+      return {
+        error: "この DB は topic 列を持っていません (v3 以前)。先に git pull して migration を通してください。",
+      };
+    }
+
+    const list = Array.isArray(args.assignments) ? args.assignments : [];
+    if (!list.length) return { error: "assignments が空です" };
+
+    const now = Date.now();
+    const upd = db.prepare(
+      `UPDATE memories SET topic = ?, updated_at = ?
+        WHERE memory_uuid = ? AND (topic IS NULL OR topic = '')`,
+    );
+    const insTopic = db.prepare(
+      `INSERT OR IGNORE INTO topics (memory_uuid, topic, assigned_by, created_at)
+       VALUES (?, ?, 'backfill', ?)`,
+    );
+    const exists = db.prepare(`SELECT topic FROM memories WHERE memory_uuid = ?`);
+
+    let updated = 0;
+    const skipped: Array<{ memory_uuid: string; reason: string }> = [];
+
+    db.exec("BEGIN");
+    try {
+      for (const a of list) {
+        const uuid = String(a?.memory_uuid ?? "").trim();
+        const topic = String(a?.topic ?? "").trim();
+        if (!uuid || !topic) {
+          skipped.push({ memory_uuid: uuid || "(空)", reason: "memory_uuid か topic が空" });
+          continue;
+        }
+        const row = exists.get(uuid) as { topic: string | null } | undefined;
+        if (!row) {
+          // ★実際に踏んだ★: 一覧を人が読む時に uuid を短く切って表示することがあり、
+          //   その切った形をそのまま渡すと 当然 見つからない。
+          //   「存在しません」だけだと ★記憶が消えたのかと誤解する★ ので、原因を書く。
+          const partial = db
+            .prepare(`SELECT COUNT(*) AS n FROM memories WHERE memory_uuid LIKE ?`)
+            .get(`${uuid}%`) as { n: number };
+          skipped.push({
+            memory_uuid: uuid,
+            reason:
+              partial.n > 0
+                ? `その uuid で始まる memory が ${partial.n} 件あります。★uuid が短縮されています。★ list_missing_topic が返した memory_uuid を そのまま (省略せず) 渡してください`
+                : "その memory_uuid は存在しません",
+          });
+          continue;
+        }
+        if (row.topic && row.topic.trim()) {
+          skipped.push({ memory_uuid: uuid, reason: `既に見出しがあります (${row.topic})` });
+          continue;
+        }
+        upd.run(topic, now, uuid);
+        insTopic.run(uuid, topic, now);
+        updated += 1;
+      }
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+
+    const remaining = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM memories WHERE (topic IS NULL OR topic = '') AND is_superseded = 0`,
+        )
+        .get() as { n: number }
+    ).n;
+
+    return {
+      updated,
+      skipped_count: skipped.length,
+      skipped,
+      missing_remaining: remaining,
+      next:
+        remaining > 0
+          ? `まだ ${remaining} 件 残っています。nenrin.list_missing_topic をもう一度呼んでください。`
+          : "★全部 埋まりました。★ nenrin.recall_by_topic で語から引けるようになっています。無関係な語で 0 件が返るか確かめてください。",
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function toolDreamOpenBatch(
+  cwd: string,
+  args: { note: string },
+): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const now = Date.now();
+    const jst = new Date(now + 9 * 3600 * 1000);
+    const ymd = jst.toISOString().slice(0, 10);
+    const hm =
+      String(jst.getUTCHours()).padStart(2, "0") +
+      String(jst.getUTCMinutes()).padStart(2, "0");
+    const batchDate = `${ymd}/manual-${hm}`;
+    const promptHash = contentHash(`nenrin-open-batch:${batchDate}:${args.note}`);
+
+    const existing = db
+      .prepare(
+        `SELECT id, status FROM dreaming_batches
+         WHERE batch_date = ? AND classifier_version = ? AND projection_version = ?`,
+      )
+      .get(batchDate, CLASSIFIER_VERSION, PROJECTION_VERSION) as
+      | { id: number; status: string }
+      | undefined;
+    if (existing) {
+      return {
+        batch_id: existing.id,
+        batch_date: batchDate,
+        status: existing.status,
+        reused: true,
+        note: "同じ分に既に開けてあります。status が partial ならそのまま commit できます",
+      };
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO dreaming_batches
+           (batch_date, started_at, ended_at, events_processed, memories_generated,
+            classifier_version, projection_version, model_id, prompt_hash,
+            input_tokens, output_tokens, status, notes)
+         VALUES (?, ?, NULL, 0, 0, ?, ?, 'manual-open', ?, NULL, NULL, 'partial', ?)`,
+      )
+      .run(
+        batchDate,
+        now,
+        CLASSIFIER_VERSION,
+        PROJECTION_VERSION,
+        promptHash,
+        args.note,
+      );
+
+    return {
+      batch_id: Number(info.lastInsertRowid),
+      batch_date: batchDate,
+      status: "partial",
+      reused: false,
+      warning:
+        "開けたまま放置すると partial が残り続けます。この会話のうちに commit してください",
+    };
+  } finally {
+    db.close();
+  }
+}
+
 async function toolDreamPartialBatches(cwd: string): Promise<unknown> {
   const db = await openDB(cwd);
   try {
@@ -1082,22 +1462,79 @@ async function toolDreamGetBatch(
            AND event_type IN ('inbox_snapshot', 'compact_boundary')
          ORDER BY occurred_at`,
       )
-      .all(batch.batch_date);
+      .all(batch.batch_date) as Array<{ id: number }>;
+
+    // ★2026-07-30 追加: この batch に「既に入っている記憶」を必ず申告する★
+    //
+    //   実測でこうなりました。batch 1 は status='partial' でしたが、
+    //   ★既に記憶12件が入っていました。★ 紙が書き替わって再取り込みされ、
+    //   一度 classify 済みの batch が partial に戻ったためです。
+    //   そして dream_get_batch は ★分類済みの event も含めて全部★ 返していました。
+    //   結果、私は同じ event をもう一度 classify し、同じ中身を12件 足しかけました。
+    //
+    //   ★止めたのは uuid の UNIQUE 制約だけです。★
+    //   そして同じ日に私が入れた「連番を続きから振る」直しは、
+    //   ★まさにその UNIQUE 衝突を無くすもの★ なので、
+    //   単独で有効にすると ★二重の記憶が黙って入ります。★
+    //   （今朝の取り込みの直しと同じ形です。1つ直すと隣に穴が開く）
+    //
+    //   → 隠さず出す。source_event_id で紐付いていれば event 単位で印を付け、
+    //     紐付いていない古い行は ★「どの event から来たか記録が無い」と明記する。★
+    //     推測で除外しません（今朝それをやって二重取り込みを起こしました）。
+    const memCount = (
+      db
+        .query(`SELECT COUNT(*) AS n FROM memories WHERE batch_id = ?`)
+        .get(batch.id) as { n: number } | undefined
+    )?.n ?? 0;
+    const linkedIds = new Set(
+      (
+        db
+          .query(
+            `SELECT DISTINCT source_event_id AS eid FROM memories
+              WHERE batch_id = ? AND source_event_id IS NOT NULL`,
+          )
+          .all(batch.id) as Array<{ eid: number }>
+      ).map((r) => r.eid),
+    );
+    const unlinked = memCount - linkedIds.size;
+    const eventsMarked = events.map((e) => ({
+      ...e,
+      already_classified: linkedIds.has(e.id),
+    }));
+
+    let warning: string | undefined;
+    if (memCount > 0) {
+      warning =
+        `★この batch には既に記憶が ${memCount} 件 入っています。` +
+        (linkedIds.size > 0
+          ? `うち ${linkedIds.size} 件は event と紐付いており、該当 event には already_classified: true が付いています。`
+          : "") +
+        (unlinked > 0
+          ? `★${unlinked} 件は どの event から来たかが記録されていません（source_event_id が空）。` +
+            `よって already_classified が false でも「まだ分類していない」保証はありません。` +
+            `commit の前に、既にある記憶を nenrin.recent などで読み、同じ中身を足していないか ★自分の目で★ 確かめてください。★`
+          : "") +
+        `新しく足す分だけを渡してください。連番は既にある分の続きから振られるので、★二重に渡すと二重に入ります（UNIQUE では止まりません）。★`;
+    }
 
     return {
       batch,
-      events,
+      events: eventsMarked,
+      memories_already_committed: memCount,
+      memories_without_event_link: unlinked,
+      warning,
       guidance:
-        "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。\n" +
+        "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。1 event から複数 memory も可。\n" +
         "\n" +
-        "★ v4 mandate (5 個):\n" +
+        "★ mandate (6 個):\n" +
         "1. summary (100字 max) / detail (無制限) / topic (1 keyword 日本語) を必ず分離する。content は 従来互換で summary と同じでよい。summary は 1 行要約、detail は 全文、topic は 1 keyword 主軸。\n" +
         "2. サブ label は feedback:<name> / project:<name> prefix で細分化 (importance_labels に含めれば未登録でも custom category で自動 register される)。例: 'feedback:no-idle-secretary' / 'project:pr-permanent-approval'。\n" +
         "3. 既存 memory を参照する場合は reasoning_trace 内に 'references: <memory_uuid>' と書くと参照先 memory の frequency_count が +1 される (recall_by_frequency の 幹 layer 抽出に効く)。複数参照可。\n" +
         "4. 1 turn = 1 memory を基本に turn 単位で分割する。inbox_snapshot を丸ごと 1 memory にせず turn 単位に切ってください。\n" +
         "5. 抽出できない turn は skip (memories 配列に含めない)。全 turn 抽出不能なら memories:[] で commit → batch は done になります。\n" +
+        "6. ★どの event から取ったかを source_event_id に必ず入れてください。★ 空だと、次に同じ batch を開いたとき「分類済みかどうか」を機械で見分けられません。紙が書き替わって再取り込みされると done の batch が partial に戻るため、印が無いと同じ event をもう一度 classify して二重の記憶を作ります。\n" +
         "\n" +
-        "従来通り: importance_labels は permanent/decision/commitment/preference/identity/project_state/deadline/unresolved/correction/failure/transient から複数選択可 (v4 サブ label 併記可)。entities は表記ゆれを raw_name に、寄せ先を canonical_name に。",
+        "従来通り: importance_labels は permanent/decision/commitment/preference/identity/project_state/deadline/unresolved/correction/failure/transient から複数選択可 (サブ label 併記可)。entities は表記ゆれを raw_name に、寄せ先を canonical_name に。",
     };
   } finally {
     db.close();
@@ -1123,6 +1560,7 @@ type DreamMemoryInput = {
   occurred_at?: number;
   supersedes?: string;
   reasoning_trace?: string;
+  source_event_id?: number;
 };
 
 async function toolDreamCommit(
@@ -1165,7 +1603,7 @@ async function toolDreamCommit(
          importance_level, confidence, assigned_by, locked,
          occurred_at, valid_from, valid_to, is_superseded, supersedes,
          reasoning_trace, source_event_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'dreaming', 0, ?, NULL, NULL, 0, ?, ?, NULL, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'dreaming', 0, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)`,
     );
     const insertMemLabel = db.prepare(
       `INSERT OR IGNORE INTO memory_labels (memory_uuid, label_id, weight, assigned_by, reason, created_at)
@@ -1183,8 +1621,18 @@ async function toolDreamCommit(
       `UPDATE memories SET is_superseded = 1, valid_to = ?, updated_at = ?
        WHERE memory_uuid = ?`,
     );
+    // 2026-08-02 修正 (boss 経由で boost が発見):
+    //   旧実装は `memories_generated = ?` に「この呼び出しで挿入した件数」を渡していた。
+    //   1 batch に対して dream_commit を複数回呼ぶと (紙が書き替わって partial に戻った時に起きる)、
+    //   ★最後の呼び出しの件数で上書きされる★。実測 boost 束1: 申告 1 / 実数 13。
+    //   累積 (+= ?) でも、途中で ROLLBACK した回があるとズレる。
+    //   → ★実数を数えて入れる★。これなら何回呼んでも、失敗が挟まっても、必ず実態と一致する。
     const finishBatch = db.prepare(
-      `UPDATE dreaming_batches SET status = 'done', ended_at = ?, memories_generated = ? WHERE id = ?`,
+      `UPDATE dreaming_batches
+          SET status = 'done',
+              ended_at = ?,
+              memories_generated = (SELECT COUNT(*) FROM memories WHERE batch_id = ?)
+        WHERE id = ?`,
     );
     // v4: サブ label 自動 INSERT (feedback:* / project:* prefix ある未知 label 用)
     const insertSubLabel = db.prepare(
@@ -1204,13 +1652,34 @@ async function toolDreamCommit(
     let auto_registered_sublabels = 0;
     let frequency_bumps = 0;
 
+    // ★2026-07-30 追加: 連番を 既にある分の続きから振る★
+    //
+    //   uuid = hash(batch_id : 連番 : classifier : projection) なので、
+    //   連番を毎回 0 から振ると ★同じ batch へ二度 commit できません。★
+    //   実測 2026-07-30: 一度 classify した batch（記憶12件）へ足そうとして
+    //   UNIQUE constraint failed: memories.memory_uuid で ★12件 全部 落ちました。★
+    //
+    //   ★これは「増えた分だけ取り込む」直しと正面から衝突します。★
+    //   紙が伸びて batch が partial に戻ると、その日はもう記憶を足せません。
+    //   ＝ 取り込みは直ったのに ★記憶には入らない★ という形になります。
+    //   そして落ち方が全件なので、★1件でも重なると その日の分が丸ごと入りません。★
+    //
+    //   → 既にある最大の連番の ★続きから★ 振る。過去の行には触りません。
+    const seqRow = db
+      .query(
+        `SELECT COALESCE(MAX(within_batch_seq), -1) AS mx FROM memories WHERE batch_id = ?`,
+      )
+      .get(batch.id) as { mx: number } | undefined;
+    const seqBase = (seqRow?.mx ?? -1) + 1;
+
     // batch 単位のトランザクション
     db.exec("BEGIN");
     try {
       for (let i = 0; i < args.memories.length; i++) {
         const m = args.memories[i]!;
+        const seq = seqBase + i;
         const uuid = contentHash(
-          `${batch.id}:${i}:${batch.classifier_version}:${batch.projection_version}`,
+          `${batch.id}:${seq}:${batch.classifier_version}:${batch.projection_version}`,
         );
         const occurred = m.occurred_at ?? batch.started_at;
 
@@ -1222,7 +1691,7 @@ async function toolDreamCommit(
         insertMemory.run(
           uuid,
           batch.id,
-          i,
+          seq,
           batch.classifier_version,
           batch.projection_version,
           m.memory_type,
@@ -1235,6 +1704,10 @@ async function toolDreamCommit(
           occurred,
           m.supersedes ?? null,
           m.reasoning_trace ?? null,
+          // ★2026-07-30 追加: どの event から取ったかを残す★
+          //   これが空だと、次に同じ batch を開いたとき
+          //   ★分類済みかどうかを機械で見分けられません（実測 35件すべて空でした）。★
+          m.source_event_id ?? null,
           now,
           now,
         );
@@ -1304,7 +1777,7 @@ async function toolDreamCommit(
         }
       }
 
-      finishBatch.run(now, inserted, batch.id);
+      finishBatch.run(now, batch.id, batch.id);
       db.exec("COMMIT");
     } catch (e) {
       db.exec("ROLLBACK");
@@ -1473,10 +1946,6 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
               ? (payload as { hits: unknown[] }).hits.length
               : 0;
             break;
-          case "nenrin.dream_open_batch":
-            payload = await toolDreamOpenBatch(cwd, args as { note: string });
-            hits = (payload as { batch_id?: number }).batch_id ? 1 : 0;
-            break;
           case "nenrin.recall_by_frequency":
             payload = await toolRecallByFrequency(
               cwd,
@@ -1493,6 +1962,28 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
           case "nenrin.get_event_detail":
             payload = await toolGetEventDetail(cwd, args as { event_id: number });
             hits = (payload as { event?: unknown }).event ? 1 : 0;
+            break;
+          case "nenrin.list_missing_topic":
+            payload = await toolListMissingTopic(
+              cwd,
+              args as { limit?: number; include_detail?: boolean },
+            );
+            hits = Array.isArray((payload as { memories?: unknown[] }).memories)
+              ? (payload as { memories: unknown[] }).memories.length
+              : 0;
+            break;
+          case "nenrin.backfill_topic":
+            payload = await toolBackfillTopic(
+              cwd,
+              args as { assignments: Array<{ memory_uuid: string; topic: string }> },
+            );
+            hits = typeof (payload as { updated?: number }).updated === "number"
+              ? (payload as { updated: number }).updated
+              : 0;
+            break;
+          case "nenrin.dream_open_batch":
+            payload = await toolDreamOpenBatch(cwd, args as { note: string });
+            hits = (payload as { batch_id?: number }).batch_id ? 1 : 0;
             break;
           case "nenrin.dream_partial_batches":
             payload = await toolDreamPartialBatches(cwd);

@@ -1838,13 +1838,16 @@ async function toolDreamGetBatch(
       guidance:
         "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。1 event から複数 memory も可。\n" +
         "\n" +
-        "★ mandate (6 個):\n" +
+        "★ mandate (7 個):\n" +
         "1. summary (100字 max) / detail (無制限) / topic (1 keyword 日本語) を必ず分離する。content は 従来互換で summary と同じでよい。summary は 1 行要約、detail は 全文、topic は 1 keyword 主軸。\n" +
         "2. サブ label は feedback:<name> / project:<name> prefix で細分化 (importance_labels に含めれば未登録でも custom category で自動 register される)。例: 'feedback:no-idle-secretary' / 'project:pr-permanent-approval'。\n" +
         "3. 既存 memory を参照する場合は reasoning_trace 内に 'references: <memory_uuid>' と書くと参照先 memory の frequency_count が +1 される (recall_by_frequency の 幹 layer 抽出に効く)。複数参照可。\n" +
         "4. 1 turn = 1 memory を基本に turn 単位で分割する。inbox_snapshot を丸ごと 1 memory にせず turn 単位に切ってください。\n" +
         "5. 抽出できない turn は skip (memories 配列に含めない)。全 turn 抽出不能なら memories:[] で commit → batch は done になります。\n" +
         "6. ★どの event から取ったかを source_event_id に必ず入れてください。★ 空だと、次に同じ batch を開いたとき「分類済みかどうか」を機械で見分けられません。紙が書き替わって再取り込みされると done の batch が partial に戻るため、印が無いと同じ event をもう一度 classify して二重の記憶を作ります。\n" +
+        "7. ★「誰に・何を・いくらで」を含む turn は 必ず memory にしてください。★ 会社名 / 商材 / 金額 / 場所 は entities に入れ、topic にも その語を使う。\n" +
+        "   理由: 記録は放っておくと「やり方」ばかりになります (やり方は毎日 失敗するので書かれ、対象は失敗しないので書かれない)。実測 2026-08-02: boss 8本中「事業」0本 / 秘書 56本中「顧客」「売上」0本 / tasteck 84本中「軽貨物」0本 — その日 20通とも軽貨物の会社に送っているのに。8本でも84本でも同じ穴で、本数の問題ではありません。\n" +
+        "   実害: boss が tasteck に軽貨物 44 社を集めさせ、代表に止められました (軽貨物は boost の担当)。そして boss の 8 本のうち唯一「対象」が入っている 1 本が『会社境界を認識していなかった』で、その通りに間違えています。\n" +
         "\n" +
         "従来通り: importance_labels は permanent/decision/commitment/preference/identity/project_state/deadline/unresolved/correction/failure/transient から複数選択可 (サブ label 併記可)。entities は表記ゆれを raw_name に、寄せ先を canonical_name に。",
     };

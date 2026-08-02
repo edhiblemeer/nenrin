@@ -21,12 +21,12 @@
  * Portable: 絶対パス非依存。state は ~/.claude/nenrin-state.json。
  */
 
-import { readFileSync, existsSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, existsSync, statSync, readdirSync } from "node:fs";
+import { join, basename } from "node:path";
 import { readHookInput, loadState, saveState, sessionOf } from "./lib/hookio.ts";
 import type { SessionState } from "./lib/hookio.ts";
 import { estimateTokens } from "./lib/tokens.ts";
-import { today, inboxPath } from "./lib/paths.ts";
+import { today, inboxPath, inboxDir } from "./lib/paths.ts";
 import { openDB, dbPath } from "./lib/db.ts";
 
 const REINJECT_TOKENS = parseInt(process.env.NENRIN_REINJECT_TOKENS ?? "60000", 10);
@@ -205,29 +205,114 @@ const STALE_DREAM_DAYS = parseInt(process.env.NENRIN_STALE_DREAM_DAYS ?? "2", 10
  */
 const DREAM_PAPER_BYTES = parseInt(process.env.NENRIN_DREAM_PAPER_BYTES ?? "8000", 10);
 
+/** 溜まっている限り鳴らすが、毎回は煩い。この turn 数だけ間を空ける。 */
+const DREAM_PROMPT_EVERY_TURNS = parseInt(
+  process.env.NENRIN_DREAM_PROMPT_EVERY_TURNS ?? "10",
+  10,
+);
+
+/**
+ * ★未記入 — 紙に書いたが、まだ記憶になっていない量★
+ *
+ * 紙の大きさから「どこまで読んだか」を引く。読んだ位置は events.source_path /
+ * source_line に元から入っている (source_line は行番号ではなく ★何 byte 目まで★)。
+ *
+ * ★最初 私はこれを memories.source_event_id で測ろうとして失敗した★:
+ *   56 本のうち紐づいていたのは 38 本、レーンによっては 0 本。
+ *   ★測り方そのものが穴で、0 と出ても「溜まっていない」とは言えなかった。★
+ */
+async function unwrittenBytes(
+  cwd: string,
+): Promise<{ total: number; worst: string | null } | null> {
+  try {
+    const dir = inboxDir(cwd);
+    if (!existsSync(dir)) return null;
+
+    // ★どこまで読んだか★ を引く。
+    //
+    // ★DB がまだ無い場合は「読んだ位置ゼロ」として続ける。★
+    //   ここで黙ると、★一度も記憶にしていない席 (= 未記入 100%) で
+    //   いちばん促すべき時に何も出ない★。
+    //   (実測 2026-08-02: 隔離環境で紙 12KB を置いても促しが出ず、
+    //    原因は「DB が無いので測れない → null → 黙る」だった)
+    const read = new Map<string, number>();
+    if (existsSync(dbPath(cwd))) {
+      try {
+        const db = await openDB(cwd);
+        try {
+          for (const r of db
+            .prepare(
+              `SELECT source_path AS p, MAX(source_line) AS mx FROM events
+                WHERE source_path IS NOT NULL GROUP BY source_path`,
+            )
+            .all() as { p: string; mx: number | null }[]) {
+            read.set(basename(r.p), r.mx ?? 0);
+          }
+        } finally {
+          db.close();
+        }
+      } catch {
+        // 読めなければ「読んだ位置ゼロ」のまま続ける (多めに促す側に倒す)
+      }
+    }
+
+    let total = 0;
+    let worst: string | null = null;
+    let worstLeft = 0;
+    for (const f of readdirSync(dir).filter((x) =>
+      /^\d{4}-\d{2}-\d{2}\.md$/.test(x),
+    )) {
+      const size = statSync(join(dir, f)).size;
+      const left = Math.max(0, size - (read.get(f) ?? 0));
+      total += left;
+      if (left > worstLeft) {
+        worstLeft = left;
+        worst = f;
+      }
+    }
+    return { total, worst };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * ★差分ではなく累積で促す★ (代表 2026-08-02 20:15
+ *   「未記入のテキスト量で促す。22時って概念は最低ラインで頻繁にやっていい」)
+ *
+ * ★前の版 (同日 PR #38) は「前回 促してからの伸び」= 差分で見ていた。★
+ *   差分だと、一度 促した時点で基準が引き直される。
+ *   ⇒ 溜まったまま放っておいても、それ以上は鳴らない。
+ *   実測 (2026-08-02・秘書の席): その作りが見逃していた累積は ★94,610 bytes★。
+ *   7/28 の紙は 9,996 bytes のうち ★34 bytes しか読まれていなかった★。
+ *
+ * ★黙らせる方法を「記憶にする」の一つだけにする★:
+ *   溜まっている限り (間を空けつつ) 鳴り続ける。減らせば静かになる。
+ *   時刻でも回数でもなく、★中身の量★が条件。
+ */
 async function paperGrewPrompt(cwd: string, s: SessionState): Promise<string | null> {
   try {
-    const p = inboxPath(cwd);
-    if (!existsSync(p)) return null;
-    const now = statSync(p).size;
+    const u = await unwrittenBytes(cwd);
+    if (!u || u.total < DREAM_PAPER_BYTES) return null;
 
-    // 初回は基準を置くだけ (起動直後に鳴らさない)
-    if (s.lastDreamPromptBytes === undefined) {
-      s.lastDreamPromptBytes = now;
-      return null;
-    }
-    const grew = now - s.lastDreamPromptBytes;
-    if (grew < DREAM_PAPER_BYTES) return null;
+    // 溜まっていても毎ターンは鳴らさない
+    const turn = s.turnCount ?? 0;
+    const last = s.lastDreamPromptTurn ?? -DREAM_PROMPT_EVERY_TURNS;
+    if (turn - last < DREAM_PROMPT_EVERY_TURNS) return null;
+    s.lastDreamPromptTurn = turn;
 
-    s.lastDreamPromptBytes = now;
-    const kb = (grew / 1000).toFixed(1);
+    const kb = (u.total / 1000).toFixed(1);
     return (
-      `🌳 [nenrin] ★紙が ${kb}KB 伸びました。いま記憶にしておきませんか。★\n` +
+      `🌳 [nenrin] ★紙に書いたまま記憶になっていない分が ${kb}KB あります` +
+      (u.worst ? ` (いちばん多いのは ${u.worst})` : "") +
+      "。いま記憶にしてください。★\n" +
       "   夜まで待つと、この会話が終わった時点で入らないものが出ます。\n" +
-      "   1. nenrin.dream_open_batch({note: \"なぜ今 開けたか\"})\n" +
+      "   22 時は最低ラインであって、溜まったらいつ走らせても構いません。\n" +
+      '   1. nenrin.dream_open_batch({note: "なぜ今 開けたか"})\n' +
       "   2. nenrin.dream_get_batch({batch_id}) で中身を読む\n" +
       "   3. nenrin.dream_commit({batch_id, memories}) で記憶にする\n" +
-      "   ※ 抽出できるものが無ければ memories:[] で commit して構いません。"
+      "   ※ 抽出できるものが無ければ memories:[] で commit して構いません。\n" +
+      "   ※ この知らせは記憶にするまで、間を空けて出ます。"
     );
   } catch {
     return null; // 出せなくても本業を止めない
@@ -420,17 +505,17 @@ async function main() {
     if (s.lastInjectTokens === undefined) {
       s.lastInjectTokens = tokens;
       s.lastCheckpointTokens = tokens;
-      // ★2026-08-02 修正★ 紙の基準もここで置く。
+      // ★2026-08-02 (二度目の修正)★ 未記入の知らせは、この return より前に出す。
+      //
       //   この return は transcript の基準を置くためのものだが、
       //   ★紙の判定まで巻き込んで飛ばしていた。★
-      //   紙は transcript とは別の量なので、ここで基準だけ置いて次から測る。
-      //   (実測: 閾値 8,000 を超えても促しが出ず、この return が原因だった)
-      try {
-        const ip = inboxPath(cwd);
-        if (existsSync(ip)) s.lastDreamPromptBytes = statSync(ip).size;
-      } catch {
-        /* 置けなくても本業を止めない */
-      }
+      //
+      //   一度目の修正では「初回は紙の基準を置くだけ」にした。差分で見ていたので
+      //   基準が要ったからだが、★累積で見るなら基準は要らない★。
+      //   むしろ ★起動直後こそ「昨日までの未記入」が溜まっている★ ので、
+      //   ここで黙るのは いちばん出すべき時に出さないことになる。
+      const first = await paperGrewPrompt(cwd, s);
+      if (first) process.stdout.write(first);
       saveState(state);
       return;
     }

@@ -230,6 +230,21 @@ sync_one() {
   BAK="${CACHE}.bak.${STAMP}"
   cp -r "$CACHE" "$BAK" 2>/dev/null && echo "     退避: $BAK"
 
+  # ★2026-08-02 追加★ 古い退避を掃除する。
+  #   merge のたびに --apply すると退避が溜まる (実測: 1 日で 7 個)。
+  #   消すのは「新しい 3 個より古いもの」だけ。直近は残す
+  #   (戻したい時に要るのは直近であって、1 週間前ではない)。
+  local keep=3 old_bak
+  while IFS= read -r old_bak; do
+    [ -d "$old_bak" ] || continue
+    rm -rf "$old_bak" && echo "     古い退避を削除: $(basename "$old_bak")"
+  done < <(ls -1dt "${CACHE}".bak.* 2>/dev/null | tail -n +$((keep + 1)))
+  # 差分 file も同じ数だけ残す
+  while IFS= read -r old_bak; do
+    [ -f "$old_bak" ] || continue
+    rm -f "$old_bak"
+  done < <(ls -1t "$(dirname "$CACHE")"/cache-only-lines.*.diff 2>/dev/null | tail -n +$((keep + 1)))
+
   DIFFOUT=""
   if [ "$DANGER" -eq 1 ]; then
     DIFFOUT="$(dirname "$CACHE")/cache-only-lines.${STAMP}.diff"

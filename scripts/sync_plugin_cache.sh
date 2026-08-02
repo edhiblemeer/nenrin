@@ -28,6 +28,19 @@
 #   bash scripts/sync_plugin_cache.sh            # 差分を見るだけ (何も書かない)
 #   bash scripts/sync_plugin_cache.sh --apply    # 実際に届ける
 #
+# ★この script を走らせる前に、git が分かれていないか確かめてください★
+#
+#   git pull --ff-only
+#
+#   ★「git pull」ではなく必ず --ff-only を付けます。★
+#   素の pull は、分かれていても merge commit を自動で作って通ってしまい、
+#   ★分かれたことに気づけません★ (ミーアの指摘・2026-08-02)。
+#   --ff-only なら分かれている時に止まります。★止まるのは正常な検知です。★
+#
+#   実例: ミーアの VPS は手元に 4 commit・手を入れた跡 5 file があり、
+#   --ff-only で "fatal: Not possible to fast-forward" と止まりました。
+#   止まらない席では、分かれたまま進みます。
+#
 set -uo pipefail
 
 DEV="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

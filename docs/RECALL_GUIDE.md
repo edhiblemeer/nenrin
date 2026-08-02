@@ -189,3 +189,39 @@ boss     「事業」で 0 件と断言された    → 同じ返り値に「事
 回避が回っているので、誰も壊れているとは言いません。
 
 **使い分けを配っていなかったのが、そもそもの原因です。**
+
+---
+
+## 9. 配る前に — `git pull` ではなく `git pull --ff-only`
+
+```
+git pull --ff-only
+```
+
+**素の `git pull` は、枝が分かれていても merge commit を自動で作って通ってしまいます。**
+通ったように見えて、**分かれたことに気づけません**。
+
+`--ff-only` なら分かれている時に止まります。**止まるのは正常な検知です。**
+
+```
+実例 (2026-08-02): meer の VPS
+  git pull           → 通ってしまう可能性があった
+  git pull --ff-only → fatal: Not possible to fast-forward, aborting
+                       手元に 4 commit・手を入れた跡 5 file があった
+```
+
+**止まらない席では、分かれたまま進みます。**
+
+### commit ID では追えません
+
+手元にしかない commit を「master に入っているか」で確かめる時、**ID では追えません**。
+PR を作る時に別 branch へ写すと ID が変わるためです。
+
+```
+実例: meer の dfe957e
+  git cat-file -t dfe957e  → ★この repo に無い★
+  ですが中身 (READ_CHUNK_BYTES / accumulateCharsRange …) は master に在る
+  → PR #20 として merge 済みだった
+```
+
+**件名を見て、その機能の語を master 側で grep してください。**

@@ -981,19 +981,71 @@ async function toolSearch(cwd: string, args: SearchArgs): Promise<unknown> {
           ).n
         : null;
 
+      // ★2026-08-02 追加 (boss が実物で踏んで発見)★
+      //
+      //   旧: 「その語では記録に無い、と判定して構いません」と ★断言していた。★
+      //
+      //   boss の実測: nenrin.search("事業") が 0 件を返し、この断言を出した。
+      //   ★同じ返り値の fallback の中に「事業」を 2 回含む記憶が表示されていた。★
+      //     「memory 39本が全部『仕事のやり方』で『何の★事業★か』が1本も無かった。
+      //       ★事業★構造を6回 間違えた」
+      //
+      //   ★道具が自分の矛盾を表示しながら断言していた。★
+      //
+      //   boss:「0件が返る → 直せば済む。
+      //         0件を『記録が無い』と断言する → ★使う側が それ以上 探さなくなる★」
+      //
+      //   → 断言をやめる。そして ★言う前に自分で検算する★:
+      //     本文を LIKE で数えて、在るのに 0 件なら「在ります」と出す。
+      //     人に「確かめてください」と頼むのではなく、道具が確かめる。
+      const terms = query_terms_for_report(args.query);
+      let likeHits = 0;
+      const likeTerms: string[] = [];
+      if (terms.length && total > 0) {
+        const cols2 = new Set(
+          (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map(
+            (r) => r.name,
+          ),
+        );
+        const targets = ["content", "summary", "detail", "topic"].filter((x) => cols2.has(x));
+        for (const t of terms) {
+          const cnt = (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS n FROM memories WHERE ${targets
+                  .map((c) => `${c} LIKE ?`)
+                  .join(" OR ")}`,
+              )
+              .get(...targets.map(() => `%${t}%`)) as { n: number }
+          ).n;
+          if (cnt > 0) {
+            likeHits += cnt;
+            likeTerms.push(`${t} (${cnt} 件)`);
+          }
+        }
+      }
+
       let why: string;
       if (total === 0) {
         why = "この project にはまだ memory が 1 件もありません (dreaming が走っていない可能性)";
       } else if (ftsRows === 0) {
         why =
           "★検索用の索引が空です。★ memory はあるのに索引に入っていません。schema migration が通っていない可能性があります (git pull して 1 度 hook を発火させてください)";
+      } else if (likeHits > 0) {
+        // ★道具が自分で矛盾を見つけた場合★ — ここは断言してはいけない
+        why =
+          `🔴 ★本文には在ります (${likeTerms.join(" / ")})。検索の側で拾えていません。★ ` +
+          "「記録が無い」と読まないでください。以下を試してください: " +
+          "(1) 別の言い回しでもう一度 (2) nenrin.recall_by_frequency で頻度順に見る " +
+          "(3) それでも出なければ 秘書レーンへ報告 (検索の不具合の可能性があります)";
       } else if (args.filter && Object.keys(args.filter).length > 0) {
         why =
-          "語では当たりませんでした。filter を外して もう一度試すと当たる場合があります";
+          "この語では当たりませんでした。filter を外して もう一度試すと当たる場合があります";
       } else {
         why =
-          "★語では当たりませんでした。= その語では記録に無い、と判定して構いません。★ " +
-          "別の言い回しでも 0 件なら、本当に記録がありません";
+          "この語では当たりませんでした。本文を直接 数えても 0 件です。" +
+          "ただし ★言い回しが違うだけの可能性は残ります★ (例:「広告」で 0 でも「宣伝」で在るかもしれません)。" +
+          "別の言い回しで 1 回 試してから「記録が無い」と判断してください。";
       }
 
       return {

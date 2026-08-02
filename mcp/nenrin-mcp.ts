@@ -53,6 +53,15 @@ type ToolSpec = {
 
 const TOOL_SPECS: ToolSpec[] = [
   {
+    name: "nenrin.selftest",
+    description:
+      "★検索が『語で選んでいるか』を自己診断する。★ 落ちる側と通る側の両方を 1 回で試す。" +
+      "落ちる側 = 機械が乱数で作った語 (記録に存在しえない) で引いて 0 件になるか。" +
+      "通る側 = 既にある記憶の見出しで引いて当たるか。" +
+      "★この tool は記憶を 1 件も書きません。★ 何度呼んでも結果が変わりません。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "nenrin.stats",
     description:
       "この project の記憶 DB の観測情報を返す。total_memories / by_level / dreaming_batches / hook_give_ups など。呼びすぎ注意 (診断用途以外は控える)。",
@@ -683,6 +692,122 @@ function applyFilter(
   `;
   const rows = db.prepare(sql).all(...params) as Array<{ memory_uuid: string }>;
   return new Set(rows.map((r) => r.memory_uuid));
+}
+
+/**
+ * ★2026-08-02 追加★ 検索が「語で選んでいるか」の自己診断。
+ *
+ * ★なぜ機械が語を作るか★ (ミーアが実測して発見・boss が構造を言語化):
+ *
+ *   私は検収の式を「/nenrin-recall ラーメン 宇宙 自転車 → 0 件なら新版」と配った。
+ *   ミーアが引いたら ★1 件★ 返った。中身を開くと ★ミーア自身が 09:56 に刻んだ記憶★で、
+ *   その中に合言葉が入っていた。★正しく動いているのに「まだ古い」に見える。★
+ *
+ *   構造: 「0 件なら新版」は ★合言葉が記録に入っていない★ ことを前提にしている。
+ *        そして ★検収を実行した記録を刻むと、その前提が壊れる。★
+ *        = ★検査が自分自身を壊す形。★
+ *
+ *   boss:「人が守る形は いつか破られます」
+ *   → 「毎回 別の語を使う」「合言葉を記録に書かない」を人に守らせるのではなく、
+ *     ★引く直前に機械が語を作る★ 形にする。作った語は返り値にしか出さない。
+ *
+ * 通る側の試験も同時にやる。落ちる側だけだと
+ * 「そもそも索引が空で何も返らない」場合も 0 件になり、通過に見えてしまう。
+ */
+function randomNonsenseTerms(): string[] {
+  // 記録に存在しえない語を作る。日本語の索引は trigram なので 3 文字以上にする。
+  const kana = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン";
+  const pick = (n: number) =>
+    Array.from({ length: n }, () => kana[Math.floor(Math.random() * kana.length)]).join("");
+  // 4〜5 文字 × 3 語。偶然 実在の語になる確率は無視できる
+  return [pick(4), pick(5), pick(4)];
+}
+
+async function toolSelftest(cwd: string): Promise<unknown> {
+  const db = await openDB(cwd);
+  try {
+    const total = (db.prepare(`SELECT COUNT(*) AS n FROM memories`).get() as { n: number }).n;
+    const ftsRows =
+      (db.prepare(`SELECT COUNT(*) AS n FROM memories_fts`).get() as { n: number } | undefined)?.n ?? 0;
+
+    // ---- 落ちる側: 機械が作った語で引いて 0 件になるか ----
+    const terms = randomNonsenseTerms();
+    const negHits = ftsSearch(db, terms.join(" "), 10);
+    const negPass = negHits.length === 0;
+
+    // ---- 通る側: 既にある記憶の見出しで引いて当たるか ----
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(memories)`).all() as Array<{ name: string }>).map((r) => r.name),
+    );
+    let posTerm: string | null = null;
+    let posHits = 0;
+    let posPass: boolean | null = null;
+    if (cols.has("topic")) {
+      const row = db
+        .prepare(
+          `SELECT topic FROM memories
+            WHERE topic IS NOT NULL AND topic != '' AND length(topic) >= 3
+            ORDER BY frequency_count DESC, occurred_at DESC LIMIT 1`,
+        )
+        .get() as { topic: string } | undefined;
+      if (row?.topic) {
+        posTerm = row.topic;
+        posHits = ftsSearch(db, posTerm, 10).length;
+        posPass = posHits > 0;
+      }
+    }
+
+    const verdicts: string[] = [];
+    if (total === 0) {
+      verdicts.push("この project にはまだ記憶が 1 件もありません (dreaming が走っていない)");
+    }
+    if (ftsRows === 0 && total > 0) {
+      verdicts.push("★検索用の索引が空です。★ 記憶はあるのに索引に入っていません (migration 未実行の疑い)");
+    }
+    if (!negPass) {
+      verdicts.push(
+        `🔴 ★落ちる側が通りません。★ 存在しない語 (${terms.join(" ")}) で ${negHits.length} 件 返りました。` +
+          "検索が語を見ていない可能性があります",
+      );
+    }
+    if (posPass === false) {
+      verdicts.push(
+        `🔴 ★通る側が通りません。★ 実在する見出し「${posTerm}」で 0 件でした。索引が壊れている可能性があります`,
+      );
+    }
+    if (posPass === null && total > 0) {
+      verdicts.push(
+        "通る側は試せませんでした (3 文字以上の見出しを持つ記憶がありません)。" +
+          "nenrin.list_missing_topic / nenrin.backfill_topic で見出しを入れると試せます",
+      );
+    }
+
+    const pass = negPass && posPass !== false && !(ftsRows === 0 && total > 0);
+
+    return {
+      pass,
+      negative: {
+        // ★毎回 機械が作る。人が語を選ばないので、記録に混ざらない★
+        terms_used: terms,
+        hits: negHits.length,
+        pass: negPass,
+        meaning: "存在しない語で 0 件 = 検索が語で選んでいる",
+      },
+      positive: {
+        term_used: posTerm,
+        hits: posHits,
+        pass: posPass,
+        meaning: "実在する見出しで当たる = 索引が生きている",
+      },
+      diagnostics: { total_memories: total, fts_indexed_rows: ftsRows },
+      notes: verdicts.length ? verdicts : ["両方通りました。検索は語で選んでいます"],
+      guarantee:
+        "★この tool は記憶を 1 件も書きません。★ 使った語は返り値にしか出ないので、" +
+        "次に呼んだ時も同じ前提で試せます (合言葉が記録に混ざって検査が壊れることがありません)",
+    };
+  } finally {
+    db.close();
+  }
 }
 
 /** 0 件時の報告用に、実際に検索へ渡した語を分解して返す (利用者が誤字に気づける) */
@@ -1896,6 +2021,10 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
         let payload: unknown;
         let hits = 0;
         switch (name) {
+          case "nenrin.selftest":
+            payload = await toolSelftest(cwd);
+            hits = (payload as { pass?: boolean }).pass ? 1 : 0;
+            break;
           case "nenrin.stats":
             payload = await toolStats(cwd);
             hits = 1;

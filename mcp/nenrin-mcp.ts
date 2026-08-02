@@ -1199,8 +1199,78 @@ async function toolRecallByLabel(
              LIMIT ?`;
       params.push(limit);
     }
-    const rows = db.prepare(sql).all(...params);
-    return { hits: rows };
+    const rows = db.prepare(sql).all(...params) as Array<{ memory_uuid: string }>;
+
+    // ★2026-08-02 追加 (boss が実測して発見)★
+    //
+    //   ★critical / high / normal / low は `importance_level` という「列」の値で、
+    //     labels 表には 1 行も入っていない。★
+    //   fact / episode / decision / rule も `memory_type` という「列」の値。
+    //
+    //   この tool は labels 表を JOIN するので、それらを渡すと ★構造上 必ず 0 件★ になる。
+    //   バグではなく、口を用意していなかっただけ。
+    //
+    //   boss の実測 (秘書 DB で再現):
+    //     label=critical → recall 0 件 / labels 表 0 件 / ★importance_level 列 4 件★
+    //     一方 nenrin.stats は列を数えるので「critical 4 件」と出る。
+    //     ⇒ ★同じ語で違う場所を見ていた。★
+    //
+    //   ★いちばん危なかったのは decision が当たったこと。★
+    //     decision は importance_labels にも memory_type にも在る。
+    //     1 つ当たると「口は生きている」と読むが、たまたま両方に在っただけだった。
+    //
+    //   → 列も見る。呼ぶ側は何も変えなくてよい
+    //     (「使う側が構造を知っている」前提の設計にしない)。
+    const LEVELS = new Set(["critical", "high", "normal", "low"]);
+    const TYPES = new Set(["fact", "episode", "decision", "rule"]);
+    const asLevels = labelList.filter((x) => LEVELS.has(x));
+    const asTypes = labelList.filter((x) => TYPES.has(x));
+
+    const seen = new Set(rows.map((r) => r.memory_uuid));
+    const extra: unknown[] = [];
+    const matchedAsColumn: string[] = [];
+
+    if ((asLevels.length || asTypes.length) && rows.length < limit) {
+      const cond: string[] = [];
+      const p2: unknown[] = [];
+      if (asLevels.length) {
+        cond.push(`m.importance_level IN (${asLevels.map(() => "?").join(",")})`);
+        p2.push(...asLevels);
+      }
+      if (asTypes.length) {
+        cond.push(`m.memory_type IN (${asTypes.map(() => "?").join(",")})`);
+        p2.push(...asTypes);
+      }
+      // AND 指定でも 列は「どれかに該当」で拾う。
+      // (importance_level と memory_type を AND で満たす指定は稀で、
+      //  0 件で返すより 拾って返す方が使う側の役に立つ)
+      p2.push(limit);
+      const colRows = db
+        .prepare(
+          `SELECT ${baseCols}${v4Cols} FROM memories m
+            WHERE ${cond.join(" OR ")}
+            ORDER BY m.occurred_at DESC LIMIT ?`,
+        )
+        .all(...p2) as Array<{ memory_uuid: string }>;
+      for (const r of colRows) {
+        if (seen.has(r.memory_uuid)) continue;
+        seen.add(r.memory_uuid);
+        extra.push(r);
+      }
+      if (extra.length) matchedAsColumn.push(...asLevels, ...asTypes);
+    }
+
+    const hits = [...rows, ...extra].slice(0, limit);
+    const out: Record<string, unknown> = { hits };
+    if (matchedAsColumn.length) {
+      out.matched_as_column = matchedAsColumn;
+      out.note =
+        `★${matchedAsColumn.join(" / ")} は ラベルではなく 列の値です。★ ` +
+        "importance_level (critical/high/normal/low) と memory_type (fact/episode/decision/rule) は " +
+        "labels 表に入っていないため、列の側から拾いました。" +
+        "nenrin.stats が数えているのも この列です。";
+    }
+    return out;
   } finally {
     db.close();
   }

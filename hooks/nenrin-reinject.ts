@@ -128,6 +128,75 @@ function checkpointPrompt(threshold: number): string {
 }
 
 /**
+ * ★2026-08-02 追加★ 最後に dreaming が走った日を見て、古ければ 1 行出す。
+ *
+ * ★なぜ「登録の有無」でなく「最後に走った日」を見るか★ (boss 提案):
+ *
+ *   2026-08-02 に Task Scheduler の dreaming 登録が消えていたことが分かった。
+ *   ★6 日 誰も気づかなかった。★ boss の memory には 7/27 の時点で
+ *   「PC が落ちたら二度と戻らない」と boss 自身が書いてあった。落ちて、戻していなかった。
+ *
+ *   だが「登録の有無」を検査するのは向きが違う:
+ *     ・登録があっても走っていないことがある
+ *       (実測: 再登録した dreaming_2200 は State=Ready なのに LastRunTime=1999年)
+ *     ・登録が無くても手で走っていることがある
+ *       (実測: 各レーンに 8/1・8/2 の batch がある。代表が直接声をかけていた)
+ *
+ *   ★どちらも「登録」からは分からない。結果 (最後に走った日) を見れば両方分かる。★
+ *
+ *   走っていれば何も出さない。静かなのが正常。
+ */
+const STALE_DREAM_DAYS = parseInt(process.env.NENRIN_STALE_DREAM_DAYS ?? "2", 10);
+
+async function staleDreamingWarning(cwd: string): Promise<string | null> {
+  try {
+    if (!existsSync(dbPath(cwd))) return null;
+    const db = await openDB(cwd);
+    try {
+      const row = db
+        .prepare(
+          `SELECT batch_date, started_at, status FROM dreaming_batches
+            ORDER BY started_at DESC LIMIT 1`,
+        )
+        .get() as { batch_date: string; started_at: number; status: string } | undefined;
+
+      // まだ一度も走っていない場合と、しばらく走っていない場合を分ける
+      if (!row) {
+        const ev = (db.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n;
+        if (ev === 0) return null; // 出来事も無いなら まだ何も始まっていない。静かにする
+        return (
+          "🌳 [nenrin] ★記憶の整理が 一度も走っていません。★ " +
+          `出来事は ${ev} 件 入っていますが、記憶になっていません。\n` +
+          "   nenrin.dream_partial_batches で処理待ちを確認し、その場で記憶にしてください。"
+        );
+      }
+
+      const days = Math.floor((Date.now() - row.started_at) / (24 * 60 * 60 * 1000));
+      if (days < STALE_DREAM_DAYS) return null; // 走っている。静かなのが正常
+
+      // 処理待ちがどれだけ溜まっているかも出す (数字がある方が動きやすい)
+      const partial = (
+        db
+          .prepare(`SELECT COUNT(*) AS n FROM dreaming_batches WHERE status = 'partial'`)
+          .get() as { n: number }
+      ).n;
+
+      return (
+        `🌳 [nenrin] ★最後に記憶の整理が走ったのは ${days} 日前 (${row.batch_date}) です。★\n` +
+        "   紙 (inbox) に書いた分が 記憶になっていない可能性があります。\n" +
+        (partial > 0 ? `   処理待ちが ${partial} 件 あります。` : "   ") +
+        "nenrin.dream_partial_batches で確認し、その場で記憶にしてください。\n" +
+        "   ※ 自動の登録が消えていても この行は出ます (登録の有無ではなく、走った結果を見ています)。"
+      );
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null; // 出せなくても本業を止めない
+  }
+}
+
+/**
  * v4 M1: 初回 UserPromptSubmit で 頻度 top-N + permanent/decision label の
  * memory を DB から pull して format string で返す。
  *
@@ -306,6 +375,10 @@ async function main() {
     if (!s.firstPromptDone) {
       const loaded = await firstPromptAutoLoad(cwd);
       if (loaded) out.push(loaded);
+      // ★2026-08-02 追加★ 記憶の整理が古ければ知らせる。
+      //   M1 と同じく 1 session に 1 回だけ。走っていれば何も出さない。
+      const stale = await staleDreamingWarning(cwd);
+      if (stale) out.push(stale);
       s.firstPromptDone = true;
     }
 

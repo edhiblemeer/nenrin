@@ -1766,6 +1766,21 @@ async function toolDreamGetBatch(
     // 対象日の inbox_snapshot event を取る (Dreaming が append したもの)
     // 実運用では compact_boundary / user_utterance も混ぜて 1 batch にする余地があるが、
     // MVP は inbox_snapshot だけを content として渡す。
+    // ★2026-08-02 修正 (issue #9・ミーアの実損)★
+    //
+    //   batch_date は ★日付とは限らない。★ 実際に使われている形:
+    //     "2026-08-02"                 1 日 1 回の取り込み
+    //     "2026-08-02#2"               同じ日に複数回 (7/30 の「伸びた分だけ」対応)
+    //     "2026-08-02/manual-0948"     手で開けた分 (dream_open_batch・PR #22)
+    //
+    //   旧実装は date(occurred_at) = batch_date で比べていたので、
+    //   ★接尾辞が付いた瞬間 events が 0 件になった。★
+    //   events_processed は 1 と出るのに events が空、という形で現れる。
+    //   ミーア:「箱の中身を読めない」= これ。
+    //
+    //   → ★先頭 10 文字 (YYYY-MM-DD) だけを取り出して比べる。★
+    //     接尾辞が何であっても、同じ日の events を拾える。
+    const batchDay = String(batch.batch_date).slice(0, 10);
     const events = db
       .prepare(
         `SELECT id, event_type, content, occurred_at, source_path
@@ -1774,7 +1789,7 @@ async function toolDreamGetBatch(
            AND event_type IN ('inbox_snapshot', 'compact_boundary')
          ORDER BY occurred_at`,
       )
-      .all(batch.batch_date) as Array<{ id: number }>;
+      .all(batchDay) as Array<{ id: number }>;
 
     // ★2026-07-30 追加: この batch に「既に入っている記憶」を必ず申告する★
     //

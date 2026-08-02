@@ -513,7 +513,23 @@ function ftsSearch(
   query: string,
   limit: number,
 ): Array<{ rowid: number; memory_uuid: string }> {
-  if (query.trim().length < 3) return [];
+  // ★2026-08-02 第 2 の修正★
+  //
+  //   旧: if (query.trim().length < 3) return [];
+  //
+  //   ★クエリ全体が 3 文字未満だと、下の LIKE 分岐に到達する前に return していた。★
+  //   同じ日の前半で「2 文字語は LIKE で補う」を入れたのに、★入口だけ直し忘れた。★
+  //
+  //   実測 (秘書 DB):
+  //     「広告」    (2 文字) → ★0 件★   ← 入口で弾かれる
+  //     「広告 予算」(5 文字) →  5 件    ← 通る (中で「広告」も LIKE で当たる)
+  //
+  //   ★「広告」「営業」「予算」「顧客」— 日本語の基本的な 2 文字語が単独で引けなかった。★
+  //   boss 経由の報告「tasteck (記憶 84 本・営業レーン) で『営業』→ 0 件」は これ。
+  //   3 レーンが「topic で 0 件なら頻度で引き直す」で回避していたのも これ。
+  //
+  //   → 空の時だけ弾く。長さでは弾かない。
+  if (!query.trim()) return [];
 
   // ★2026-08-02 修正 (meer + boost が別々に実測して発見)★
   //

@@ -198,6 +198,31 @@ boss     「事業」で 0 件と断言された    → 同じ返り値に「事
 git pull --ff-only
 ```
 
+### ★「読むだけ」と「書き替える」を分けてください★
+
+2026-08-02 に boss が踏みました。
+
+> 私は「読むだけです」と書きましたが、`git pull --ff-only` は手元を書き替えます。
+> boost が叩いた後に訂正してくれました。
+
+```
+★読むだけ★        git fetch
+                  git log origin/master..HEAD    ← 手元にしか無い commit
+                  git status --porcelain          ← 手を入れた跡
+                  bash scripts/sync_plugin_cache.sh   (--apply 無し)
+
+★書き替える★      git pull --ff-only              ← 手元が進む
+                  bash scripts/sync_plugin_cache.sh --apply
+```
+
+**枝が分かれているか調べるだけなら `git fetch` + `git log` で足ります。**
+`--ff-only` は「分かれていたら止まる」ので安全ですが、**分かれていなければ手元が進みます**。
+
+**指示を出す時は、その命令が何を変えるかを 1 回 読んでください。**
+これは手引きの側も分けて書いていなかった (私の落ち度) ので、両方が塞がって初めて閉じます。
+
+---
+
 **素の `git pull` は、枝が分かれていても merge commit を自動で作って通ってしまいます。**
 通ったように見えて、**分かれたことに気づけません**。
 

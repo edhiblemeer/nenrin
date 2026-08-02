@@ -25,7 +25,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { readHookInput, loadState, saveState, sessionOf } from "./lib/hookio.ts";
 import { estimateTokens } from "./lib/tokens.ts";
-import { today } from "./lib/paths.ts";
+import { today, inboxPath } from "./lib/paths.ts";
 import { openDB, dbPath } from "./lib/db.ts";
 
 const REINJECT_TOKENS = parseInt(process.env.NENRIN_REINJECT_TOKENS ?? "60000", 10);
@@ -101,8 +101,20 @@ function extractAnchor(cwd: string): string | null {
   return null;
 }
 
-function checkpointPrompt(threshold: number): string {
-  const path = `.nenrin/inbox/${today()}.md`;
+function checkpointPrompt(threshold: number, cwd: string): string {
+  // ★2026-08-02 修正 (issue #8・タステックの指摘)★
+  //
+  //   旧: const path = `.nenrin/inbox/${today()}.md`;   ← ★相対パス★
+  //
+  //   「どこ基準か」が書いていないので、受け取った側は自分の作業フォルダを
+  //   知っている前提で解釈することになる。タステックは正しく書けたが、
+  //   ★それは自分の cwd を知っていたから★ であって、合図が示していたわけではない。
+  //
+  //   hook は cwd を受け取っているので、★絶対パスで出せる。★
+  //   複数レーンが同じ機械で動く環境では、相対だと どこに書くか判断が要る。
+  //   表示用に / へ正規化する。Windows の \ は Markdown で escape 文字に見え、
+  //   受け取った側が貼り直す時に壊れることがある (人が読む文字列なので / が安全)。
+  const path = inboxPath(cwd).split("\\").join("/");
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, "0");
   const hhmm = `${p(d.getHours())}:${p(d.getMinutes())}`;
@@ -367,7 +379,7 @@ async function main() {
     const cpThreshold = checkpointThreshold(s.observedCompactInterval);
     if (tokens - (s.lastCheckpointTokens ?? 0) >= cpThreshold) {
       s.lastCheckpointTokens = tokens;
-      out.push(checkpointPrompt(cpThreshold));
+      out.push(checkpointPrompt(cpThreshold, cwd));
     }
 
     // 2) PERSONA ANCHOR の再注入

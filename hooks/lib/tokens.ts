@@ -29,6 +29,8 @@ const CHARS_PER_TOKEN = 3; // 日本語 / 英語混在 + tool 出力 の粗い�
  * boss review (2026-07-27) の副産物 α 対応。
  */
 const PART_CONTENT_MAX = 5000;
+/** 1 回に読む byte 数。memory をここで頭打ちにする (★fix 2026-07-28★)。 */
+const READ_CHUNK_BYTES = 4 * 1024 * 1024;
 
 /**
  * chunk / 全 file から content 文字数を積む pure helper。
@@ -62,6 +64,31 @@ function accumulateChars(raw: string): number {
 }
 
 /**
+ * [from, to) を ★chunk 単位で★ 読んで accumulateChars を積む (★fix 2026-07-28★)。
+ * 一度に Buffer.alloc(size) しないので memory は chunk 幅で頭打ちになる。
+ * chunk 境界の行は byte のまま繰り越すので、全読み版と結果は同一。
+ * (0x0A は UTF-8 の継続 byte >=0x80 と衝突しないため、改行での分割は byte 安全)
+ */
+function accumulateCharsRange(fd: number, from: number, to: number): number {
+  let chars = 0;
+  let carry = Buffer.alloc(0);
+  let pos = from;
+  while (pos < to) {
+    const len = Math.min(READ_CHUNK_BYTES, to - pos);
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, pos);
+    pos += len;
+    const combined = Buffer.concat([carry, buf]);
+    const lastNl = combined.lastIndexOf(0x0a);
+    if (lastNl < 0) { carry = combined; continue; }   // まだ行が閉じない
+    chars += accumulateChars(combined.subarray(0, lastNl).toString("utf8"));
+    carry = combined.subarray(lastNl + 1);
+  }
+  if (carry.length) chars += accumulateChars(carry.toString("utf8"));
+  return chars;
+}
+
+/**
  * transcript file から累積 tokens を推定する。
  *
  * これは「transcript の累積 tokens」であって、Claude 側の現状 context window
@@ -88,13 +115,17 @@ export function estimateTokens(
 
     // truncate / rotate 検知: 今回 size < prev offset なら state を捨てて fresh read
     if (size < prevOffset) {
-      const raw = readFileSync(transcriptPath, "utf8");
-      const chars = accumulateChars(raw);
-      return {
-        tokens: Math.floor(chars / CHARS_PER_TOKEN),
-        newOffset: size,
-        newAccumulatedChars: chars,
-      };
+      const fd0 = openSync(transcriptPath, "r");
+      try {
+        const chars = accumulateCharsRange(fd0, 0, size);
+        return {
+          tokens: Math.floor(chars / CHARS_PER_TOKEN),
+          newOffset: size,
+          newAccumulatedChars: chars,
+        };
+      } finally {
+        closeSync(fd0);
+      }
     }
 
     // 変化なし (同じ turn の複数 hook が呼ぶケース等)
@@ -109,11 +140,11 @@ export function estimateTokens(
     // 前回位置から追記分だけ読む (O(new bytes))
     const fd = openSync(transcriptPath, "r");
     try {
-      const bufferSize = size - prevOffset;
-      const buffer = Buffer.alloc(bufferSize);
-      readSync(fd, buffer, 0, bufferSize, prevOffset);
-      const chunk = buffer.toString("utf8");
-      const added = accumulateChars(chunk);
+      // ★fix (2026-07-28): prevOffset=0 (state が無い初回) だと
+      //   Buffer.alloc(size) が transcript 全量になる。実測 1.07GB の transcript で
+      //   hook 1 回が 5.08GB / 21 秒。★chunk 単位で読んで memory を頭打ちにする★。
+      //   accumulateChars は行ごとの加算なので、chunk 境界の行を繰り越せば結果は同一。
+      const added = accumulateCharsRange(fd, prevOffset, size);
       const newAccumulated = prevAccumulatedChars + added;
       return {
         tokens: Math.floor(newAccumulated / CHARS_PER_TOKEN),

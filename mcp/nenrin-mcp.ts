@@ -1841,7 +1841,13 @@ async function toolDreamGetBatch(
            AND event_type IN ('inbox_snapshot', 'compact_boundary')
          ORDER BY occurred_at`,
       )
-      .all(batchDay) as Array<{ id: number }>;
+      .all(batchDay) as Array<{
+        id: number;
+        event_type: string;
+        content: string;
+        occurred_at: number;
+        source_path: string | null;
+      }>;
 
     // ★2026-07-30 追加: この batch に「既に入っている記憶」を必ず申告する★
     //
@@ -1876,10 +1882,52 @@ async function toolDreamGetBatch(
       ).map((r) => r.eid),
     );
     const unlinked = memCount - linkedIds.size;
-    const eventsMarked = events.map((e) => ({
-      ...e,
-      already_classified: linkedIds.has(e.id),
-    }));
+
+    // ★2026-08-04 修正 (boss 実測)★
+    //
+    //   この tool は ★全 event の content を全文★ 返していました。
+    //   実測: 2026-08-04 の batch = 67 event / ★206,325 字★
+    //         1 event で 15,925 字のものが在り、道具が「大きすぎる」と拒否しました。
+    //   ⇒ 箱が開けない ⇒ partial のまま残る ⇒ 「鳴っているが閉じていない」。
+    //
+    //   ★設計は既に「一覧は軽く・中身は要求時だけ」でした。★
+    //   nenrin.get_event_detail の説明にこう書いてあります:
+    //     「summary で拾った event の 全文取得用。巨大 event の on-demand 詳細取得に使う」
+    //   ⇒ 入口が詰まっていたのではなく、★実装が設計どおり動いていなかった。★
+    //
+    //   直し方は ★後方互換★ にしてあります (他レーンが同じ道具を使っているため):
+    //     ・合計が予算内なら ★今までと完全に同じ★ (全文を返す)
+    //     ・予算を超えた時だけ 頭 HEAD_CHARS 字に切り、
+    //       content_truncated / content_full_chars を付けて
+    //       ★nenrin.get_event_detail(event_id) で取り直せ★ と明示する。
+    //   ⇒ 小さい日は挙動が変わりません。大きい日だけ「拒否」が「一覧」に変わります。
+    const TOTAL_BUDGET_CHARS = 60_000;
+    const HEAD_CHARS = 400;
+    const totalChars = events.reduce(
+      (n, e) => n + (e.content ? String(e.content).length : 0),
+      0,
+    );
+    const truncating = totalChars > TOTAL_BUDGET_CHARS;
+    const eventsMarked = events.map((e) => {
+      const full = e.content == null ? "" : String(e.content);
+      const marked: Record<string, unknown> = {
+        ...e,
+        already_classified: linkedIds.has(e.id),
+      };
+      if (truncating && full.length > HEAD_CHARS) {
+        marked.content = full.slice(0, HEAD_CHARS);
+        marked.content_truncated = true;
+        marked.content_full_chars = full.length;
+      }
+      return marked;
+    });
+    const truncated_notice = truncating
+      ? `★この batch は合計 ${totalChars.toLocaleString()} 字あり、予算 ${TOTAL_BUDGET_CHARS.toLocaleString()} 字を超えています。` +
+        `content は頭 ${HEAD_CHARS} 字だけ返しました（content_truncated: true の event）。` +
+        `★全文が要る event は nenrin.get_event_detail(event_id) で1件ずつ取ってください。★` +
+        `頭 ${HEAD_CHARS} 字で判断できる event は そのまま classify して構いません。` +
+        `★切られていることを黙って無視して「中身が薄い」と結論しないでください。★`
+      : undefined;
 
     let warning: string | undefined;
     if (memCount > 0) {
@@ -1901,6 +1949,9 @@ async function toolDreamGetBatch(
       events: eventsMarked,
       memories_already_committed: memCount,
       memories_without_event_link: unlinked,
+      total_content_chars: totalChars,
+      content_truncated: truncating,
+      truncated_notice,
       warning,
       guidance:
         "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。1 event から複数 memory も可。\n" +

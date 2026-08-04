@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# nenrin — 箱の中身を記憶にする (分類・定期実行用)
+#
+# 使い方
+#   nenrin_classify_run.sh <席の場所>
+#     例: nenrin_classify_run.sh "D:/dev/secretary"
+#
+# ★なぜ要るか★ (2026-08-04 実測)
+#   記憶になるまでには 2 つの段がある。
+#     段1 紙 → 箱   機械が動かす            ← nenrin_dream_run.sh
+#     段2 箱 → 記憶 ★AI が読んで分類する★  ← ここが止まっていた
+#   8/2 実測: 段2 は fleet の 7 席すべてで止まっていた。
+#   8/4 実測: meer では ★7 日間・12 箱・event 75 件★ が partial のまま残っていた。
+#   本人の言葉「ミスが無いのではなく 今日 気づいただけ」。
+#
+#   ★飛ぶ原因は「忘れる」ではなく 表の仕事と同じ順番待ちに入るから★ (代表 2026-08-04)。
+#   ⇒ 別のところで走らせれば、表の仕事と競合しない。
+#
+# ★質について 正直に書いておく★
+#   ここで走る側は ★その日の文脈を持っていない★。
+#   席の本人が刻む方が精度は高い (本人は「今日 何を破ったか」を知っているため)。
+#   これは ★取りこぼしを拾う網★ であって、本人が刻むことの代わりではない。
+#
+# ★二重を作らないための約束★ (boss 実測 2026-08-04: 同じ箱に同じ中身が 2 本 入っていた)
+#   UNIQUE では止まらない。だから プロンプトの中で
+#     既にある記憶を読む → 重ならないものだけ足す → source_event_id を必ず入れる
+#   を必ず守らせる。
+
+set -uo pipefail
+
+for p in "${HOME:-}/.bun/bin" "${HOME:-}/.local/bin" \
+         "/c/Users/${USERNAME:-${USER:-yoshi}}/.local/bin" \
+         "/c/Users/${USERNAME:-${USER:-yoshi}}/.bun/bin" "/usr/bin" "/bin"; do
+  [ -n "$p" ] && [ -d "$p" ] && PATH="$p:$PATH"
+done
+export PATH
+
+CWD="${1:-}"
+if [ -z "$CWD" ]; then
+  echo "usage: $0 <席の場所>" >&2
+  exit 2
+fi
+
+STATE_DIR="$CWD/.nenrin"
+LOG="$STATE_DIR/classify_run.log"
+DB="$STATE_DIR/nenrin.db"
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+now() { date '+%Y-%m-%d %H:%M:%S'; }
+say() { echo "$(now) $*" >> "$LOG"; }
+
+# 未処理の箱と記憶の数を数える
+counts() {
+  python -c "
+import sqlite3, sys
+try:
+    c = sqlite3.connect(sys.argv[1])
+    p = c.execute(\"SELECT COUNT(*) FROM dreaming_batches WHERE status='partial'\").fetchone()[0]
+    m = c.execute('SELECT COUNT(*) FROM memories').fetchone()[0]
+    c.close(); print(f'{p} {m}')
+except Exception:
+    print('0 0')
+" "$DB" 2>/dev/null || echo "0 0"
+}
+
+read -r P0 M0 <<< "$(counts)"
+
+# ── 未処理が無ければ 走らせない ──────────────────────────────
+# 走らせるだけで費用がかかる。仕事が無い時は log に 1 行 書いて終わる。
+if [ "$P0" -eq 0 ]; then
+  say "見送り  未処理の箱 0 件 (記憶 ${M0} 本)"
+  exit 0
+fi
+
+PROMPT='あなたは nenrin の分類係です。この席に溜まっている「未処理の箱」を記憶にしてください。
+
+手順（この順でお願いします）
+1. nenrin.dream_partial_batches で未処理の箱の番号を出す
+2. 箱ごとに nenrin.dream_get_batch で中身を読む
+   ★返り値に next_offset があれば null になるまで繰り返して全件 取る★
+   （1 頁目だけ見ると、一部しか見ていないのに全部見たことになります）
+3. ★足す前に、その箱に既に入っている記憶を読む★
+   （UNIQUE では二重が止まりません。実測で同じ箱に同じ中身が 2 本 入っていた例があります）
+4. ★重ならないものだけ★ を nenrin.dream_commit で足す
+   ・source_event_id を必ず入れる（どの出来事から取ったかの印。空だと次に見分けられません）
+   ・summary は 100 字以内 / detail は全文 / topic は日本語 1 語
+
+★5. どの箱も 必ず commit して閉じてください（ここがいちばん飛びます）★
+   ・重ならないものが 1 本も無かった場合も ★memories:[] で commit する★
+   ・「足すものが無いので何もしない」で終わらせない
+   ・★理由★: 閉じないと 次に走った時も 同じ箱を開いて 同じ結論を出します。
+     実測 2026-08-04: 既に 17 本 入っている箱を開き、重複が無いので 0 本 足し、
+     ★箱を閉じずに終わった★。次も同じことを繰り返す形でした。
+   ・★「足すものが無い」と「箱を閉じない」は別のことです。★
+
+守ってほしいこと
+・★盛らない。紙に書いていないことを足さない★
+・数値・固有名詞（会社名・商材・金額・場所）は そのまま残す
+・「やり方」だけでなく ★「誰に・何を・いくらで」★ を必ず拾う
+
+終わったら、★入れた本数★ と ★閉じた箱の番号★ を 1 行で報告してください。
+（閉じられなかった箱があれば その番号と理由も）'
+
+# ── 落ちても log と終了コードは必ず残す ───────────────────────
+OUT="$(cd "$CWD" && timeout 900 claude -p "$PROMPT" 2>&1)"
+RC=$?
+
+read -r P1 M1 <<< "$(counts)"
+DELTA=$(( M1 - M0 ))
+SUMMARY="未処理 ${P0}→${P1} / 記憶 ${M0}→${M1} (+${DELTA}) / rc=${RC}"
+
+if [ "$RC" -ne 0 ]; then
+  say "🔴 落ちた  $SUMMARY  :: ${OUT: -200}"
+elif [ "$P1" -ge "$P0" ]; then
+  # 走ったのに 未処理が減っていない = 静かに何もしていない
+  say "⚠️ 減っていない  $SUMMARY  :: ${OUT: -160}"
+else
+  say "実行  $SUMMARY  :: ${OUT: -120}"
+fi
+
+exit "$RC"

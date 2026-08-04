@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# nenrin — 紙を箱に取り込む (定期実行用)
+#
+# 使い方
+#   nenrin_dream_run.sh <席の場所> [--tamattara]
+#     例: nenrin_dream_run.sh "D:/dev/secretary" --tamattara
+#
+#   --tamattara  紙が前回より一定量 伸びていた時だけ走る (既定 3,000 字)
+#                伸びていなければ log に「見送り」を 1 行 書いて終わる
+#
+# ★なぜ作ったか★ (2026-08-04 実測)
+#   この Windows の dreaming は Task Scheduler に登録されていたが
+#   ★前回の実行が「一度も無い」★ で、しかも中身は
+#   ★pending の json を置くだけで 取り込みを実行していなかった★。
+#   ⇒ 8/4 に紙から取り込まれた出来事は ★0 件★。
+#   VPS の meer は cron が取り込みを直接 実行していて、同じ日に箱が 105 → 107 に増えていた。
+#   ★同じ道具で 片方だけ動いていた。OS の差ではなく 実装の層の差。★
+#
+# ★ミーアが「真似るならここだけ」と線を引いた 4 点を全部 入れている★
+#   一 log に 0 件でも 1 行         (「何もしなかった」と「走っていない」を分ける)
+#   二 走る前と後の 箱の数を載せる  (結果を持たない通知は効かない)
+#   三 落ちても 通知まで通す        (早い exit が通知を飛び越え 7/30 に 76 分 気づかなかった)
+#   四 PATH と cwd を script の中で決める (定期実行の環境は手の環境と違う)
+#
+# ★1 本にした理由★
+#   meer は「定時 4 回」と「30 分ごと」の 2 本立てで、:00 が両方に当たって
+#   ★2 回 走った★ (8/2 21:00 実測)。ずらす (:05) で回避しているが、
+#   ★そもそも紙が伸びていなければ取り込むものが無い★ ので定時は要らない。
+
+set -uo pipefail
+
+# ── 四 PATH は script の中で決める ────────────────────────────
+# 定期実行の環境には手元の PATH が無い。bun が見つからずに落ちるのを防ぐ。
+# ★USER も HOME も 定期実行の環境では空のことがある★ ので :- で守る。
+# (手で走らせた時は通り、登録すると落ちる — がいちばん見つけにくい形)
+for p in "${HOME:-}/.bun/bin" "/c/Users/${USERNAME:-${USER:-yoshi}}/.bun/bin" \
+         "/c/Program Files/nodejs" "/usr/bin" "/bin"; do
+  [ -n "$p" ] && [ -d "$p" ] && PATH="$p:$PATH"
+done
+export PATH
+
+CWD="${1:-}"
+MODE="${2:-}"
+if [ -z "$CWD" ]; then
+  echo "usage: $0 <席の場所> [--tamattara]" >&2
+  exit 2
+fi
+
+# 紙がどれだけ伸びたら走るか
+GROW_THRESHOLD="${NENRIN_DREAM_GROW_CHARS:-3000}"
+
+NENRIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HOOK="$NENRIN_DIR/hooks/nenrin-dream.ts"
+STATE_DIR="$CWD/.nenrin"
+LOG="$STATE_DIR/dream_run.log"
+MARK="$STATE_DIR/.dream_last_paper_bytes"
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+now() { date '+%Y-%m-%d %H:%M:%S'; }
+
+# ── 一 log には 0 件でも必ず 1 行 ─────────────────────────────
+# 「何もしなかった」と「そもそも走っていない」を分けるため。
+say() { echo "$(now) $*" >> "$LOG"; }
+
+# 箱の数を数える (走る前と後で比べる)
+count_batches() {
+  python -c "
+import sqlite3, sys
+try:
+    c = sqlite3.connect(sys.argv[1])
+    n = c.execute('SELECT COUNT(*) FROM dreaming_batches').fetchone()[0]
+    p = c.execute(\"SELECT COUNT(*) FROM dreaming_batches WHERE status='partial'\").fetchone()[0]
+    e = c.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+    c.close()
+    print(f'{n} {p} {e}')
+except Exception:
+    print('0 0 0')
+" "$STATE_DIR/nenrin.db" 2>/dev/null || echo "0 0 0"
+}
+
+# 今日の紙の大きさ
+paper_bytes() {
+  local f="$STATE_DIR/inbox/$(date '+%Y-%m-%d').md"
+  [ -f "$f" ] && wc -c < "$f" | tr -d ' ' || echo 0
+}
+
+# ── --tamattara: 紙が伸びていなければ 見送る ───────────────────
+PAPER_NOW="$(paper_bytes)"
+if [ "$MODE" = "--tamattara" ]; then
+  PAPER_PREV=0
+  [ -f "$MARK" ] && PAPER_PREV="$(cat "$MARK" 2>/dev/null || echo 0)"
+  GREW=$(( PAPER_NOW - PAPER_PREV ))
+  if [ "$GREW" -lt "$GROW_THRESHOLD" ]; then
+    say "見送り  紙 ${PAPER_NOW}B (前回 ${PAPER_PREV}B・伸び ${GREW}B < ${GROW_THRESHOLD}B)"
+    exit 0
+  fi
+fi
+
+# ── 二 走る前の箱の数 ────────────────────────────────────────
+read -r B0 P0 E0 <<< "$(count_batches)"
+
+# ── 三 落ちても 通知まで通す ──────────────────────────────────
+# ここで exit すると 通知が飛ぶ。rc を持って必ず最後まで行く。
+CWD_FWD="${CWD//\\//}"
+OUT="$(printf '{"cwd":"%s","hook_event_name":"SessionStart","source":"scheduled-dream"}' "$CWD_FWD" \
+       | bun "$HOOK" 2>&1)"
+RC=$?
+
+read -r B1 P1 E1 <<< "$(count_batches)"
+
+DELTA_E=$(( E1 - E0 ))
+SUMMARY="箱 ${B0}→${B1} (未処理 ${P0}→${P1}) / 出来事 ${E0}→${E1} (+${DELTA_E}) / rc=${RC}"
+
+if [ "$RC" -ne 0 ]; then
+  say "🔴 落ちた  $SUMMARY  :: ${OUT:0:200}"
+else
+  say "実行  $SUMMARY"
+fi
+
+# 次回の比較のために 今の紙の大きさを覚える (走った時だけ更新)
+echo "$PAPER_NOW" > "$MARK" 2>/dev/null || true
+
+# ★未処理の箱が溜まっていたら log に出す★
+# 取り込みは飛ばないが 分類は飛ぶ。meer 側では 7 日間 12 箱が partial のまま残っていた。
+if [ "$P1" -ge 3 ]; then
+  say "⚠️ 未処理の箱が ${P1} 件 溜まっています (取り込みは動いているが 記憶になっていない)"
+fi
+
+exit "$RC"

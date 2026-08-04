@@ -6,9 +6,15 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
 const SANDBOX = process.argv[2];
-if (!SANDBOX) { console.error("usage: bun test_get_batch.ts <sandbox_cwd>"); process.exit(2); }
+if (!SANDBOX) { console.error("usage: bun test_dream_get_batch.ts <sandbox_cwd> [server_path]"); process.exit(2); }
 
-const proc = spawn("bun", ["D:/dev/nenrin/mcp/nenrin-mcp.ts"], {
+// ★2026-08-04 修正（ミーアの指摘）★
+//   ここに私の環境の path を直書きしていた。しかも私は配る時に
+//   「bun の path に合わせてください」と書いた ── ★直書きしていたのは bun ではなくサーバの方。★
+//   ⇒ 自分の台本の中身を 誤って説明した。★配る物は 配る前に 自分で1回 読む。★
+//   既定は この台本から見た ../mcp/nenrin-mcp.ts。第2引数で上書きできる。
+const SERVER = process.argv[3] ?? new URL("../mcp/nenrin-mcp.ts", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
+const proc = spawn("bun", [SERVER], {
   env: { ...process.env, NENRIN_CWD: SANDBOX },
   stdio: ["pipe", "pipe", "pipe"],
 });

@@ -94,11 +94,22 @@ for (const id of ids) {
     check(`batch ${id}: 切った event に元の字数`, hasFullChars, `${marked.length}件を見て 全件あり=${hasFullChars}`);
     check(`batch ${id}: 注意書きが出る`, typeof p.truncated_notice === "string" && p.truncated_notice.includes("get_event_detail"), `notice=${String(p.truncated_notice).slice(0, 40)}…`);
     // ★全文が本当に取り直せるか（切ったら終わり、では検査にならない）★
+    // ★2026-08-04 修正（ブーストの指摘）★
+    //   marked が0件のとき marked[0] は undefined で、ここが TypeError で落ちていた。
+    //   2行上で [].every() の穴を塞ぎながら、★その2行下に同じ穴を残していた。★
+    //   FAIL は既に記録済みなので rc は1のままだが、
+    //   ★「落ちた」と「不合格」が同じ画面に出て 読み分けられない。★
+    //   ⇒ 0件のときは 落とさずに FAIL として記録する（実行できていないことも書く）。
     const one = marked[0];
-    const d = payloadOf(await rpc("tools/call", { name: "nenrin.get_event_detail", arguments: { event_id: one.id } }));
-    const detail = d?.detail ?? d?.content ?? d?.event?.content ?? "";
-    check(`batch ${id}: get_event_detail で全文が戻る`, String(detail).length === one.content_full_chars,
-      `detail=${String(detail).length}字 / 期待 ${one.content_full_chars}字`);
+    if (!one) {
+      check(`batch ${id}: get_event_detail で全文が戻る`, false,
+        `切った event が 0件のため 取り直しを試せていません（この検査は未実行）`);
+    } else {
+      const d = payloadOf(await rpc("tools/call", { name: "nenrin.get_event_detail", arguments: { event_id: one.id } }));
+      const detail = d?.detail ?? d?.content ?? d?.event?.content ?? "";
+      check(`batch ${id}: get_event_detail で全文が戻る`, String(detail).length === one.content_full_chars,
+        `detail=${String(detail).length}字 / 期待 ${one.content_full_chars}字`);
+    }
   } else {
     const anyMark = evs.some((e: any) => e.content_truncated);
     check(`batch ${id}: 小さい日は 印が付かない`, !anyMark, `印あり=${anyMark}`);

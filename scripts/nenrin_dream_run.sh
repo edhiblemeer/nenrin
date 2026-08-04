@@ -8,6 +8,12 @@
 #   --tamattara  紙が前回より一定量 伸びていた時だけ走る (既定 3,000 字)
 #                伸びていなければ log に「見送り」を 1 行 書いて終わる
 #
+# ★置き先の制約★
+#   この台本は ★自分の1つ上に hooks/ が在ること★ を前提にしている (下の HOOK 行)。
+#   ⇒ 置き先は <nenrin_root>/scripts/ (hooks/ と兄弟)。
+#   ⇒ プロジェクトの scripts/ に置くと HOOK が見つからず落ちる。
+#   ※ 分類の台本 (nenrin_classify_run.sh) には この依存が無いので どこに置いてもよい。
+#
 # ★なぜ作ったか★ (2026-08-04 実測)
 #   この Windows の dreaming は Task Scheduler に登録されていたが
 #   ★前回の実行が「一度も無い」★ で、しかも中身は
@@ -63,10 +69,28 @@ now() { date '+%Y-%m-%d %H:%M:%S'; }
 # 「何もしなかった」と「そもそも走っていない」を分けるため。
 say() { echo "$(now) $*" >> "$LOG"; }
 
+# ── python の在り処を1回だけ決める ────────────────────────────
+# ★2026-08-05 00:20 boost 実測: この機には python が無く python3 だけだった。★
+#   `python -c ...` が「そんな命令は無い」で落ち、`|| echo "0 0"` が ★静かに 0 を返していた★。
+#   ⇒ 「未処理0件なので見送り」が常に真になり ★1度も走らない台本★ になる。
+#   ⇒ しかも log は「見送り」なので ★正常に見える★。
+#   ⇒ ★meer も同じだった（00:25 実測・command -v python が「無い」）。2席なら構造。★
+# ★「読めない」と「無い」を分ける★ — 数えられない時は 0 を返さず 止める。
+PY="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+if [ -z "$PY" ]; then
+  say "🔴 落ちた  python3 も python も見つかりません（PATH=$PATH）。走らせずに止めます"
+  exit 3
+fi
+
 # 箱の数を数える (走る前と後で比べる)
 count_batches() {
-  python -c "
-import sqlite3, sys
+  "$PY" -c "
+import sqlite3, sys, os
+# ★まだ無い（初回）と 読めない（壊れている）を分ける★
+#   前は どちらも 0 を返していたので、壊れていても「箱 0→0」と書いて通っていた。
+if not os.path.exists(sys.argv[1]):
+    print('0 0 0')          # まだ箱が無い = 正しい 0
+    sys.exit(0)
 try:
     c = sqlite3.connect(sys.argv[1])
     n = c.execute('SELECT COUNT(*) FROM dreaming_batches').fetchone()[0]
@@ -75,8 +99,16 @@ try:
     c.close()
     print(f'{n} {p} {e}')
 except Exception:
-    print('0 0 0')
-" "$STATE_DIR/nenrin.db" 2>/dev/null || echo "0 0 0"
+    print('-1 -1 -1')       # 在るのに読めない = 止める
+" "$STATE_DIR/nenrin.db" 2>/dev/null || echo "-1 -1 -1"
+}
+
+# ★数えられなかった時は「0件」ではなく「読めない」として止める★
+guard_counts() {
+  if [ "${1:--1}" -lt 0 ]; then
+    say "🔴 落ちた  箱を数えられません（$PY で sqlite が読めない）。走らせずに止めます"
+    exit 4
+  fi
 }
 
 # 今日の紙の大きさ
@@ -99,6 +131,7 @@ fi
 
 # ── 二 走る前の箱の数 ────────────────────────────────────────
 read -r B0 P0 E0 <<< "$(count_batches)"
+guard_counts "$B0"
 
 # ── 三 落ちても 通知まで通す ──────────────────────────────────
 # ここで exit すると 通知が飛ぶ。rc を持って必ず最後まで行く。

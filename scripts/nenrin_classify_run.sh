@@ -49,21 +49,44 @@ mkdir -p "$STATE_DIR" 2>/dev/null || true
 now() { date '+%Y-%m-%d %H:%M:%S'; }
 say() { echo "$(now) $*" >> "$LOG"; }
 
+# ── python の在り処を1回だけ決める ────────────────────────────
+# ★2026-08-05 00:20 boost 実測: この機には python が無く python3 だけだった。★
+#   `python -c ...` が落ち、`|| echo "0 0"` が ★静かに 0 を返していた★。
+#   ⇒ 「未処理0件なので見送り」が常に真 ＝ ★1度も走らない台本★。
+#   ⇒ 走ったのに減っていない、ではなく ★走らないのに rc=0★。log も「見送り」で正常に見える。
+#   ⇒ ★meer も同じだった（00:25 実測・command -v python が「無い」）。2席なら構造。★
+# ★「読めない」と「無い」を分ける★
+PY="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+if [ -z "$PY" ]; then
+  say "🔴 落ちた  python3 も python も見つかりません（PATH=$PATH）。走らせずに止めます"
+  exit 3
+fi
+
 # 未処理の箱と記憶の数を数える
 counts() {
-  python -c "
-import sqlite3, sys
+  "$PY" -c "
+import sqlite3, sys, os
+# ★まだ無い（初回）と 読めない（壊れている）を分ける★
+if not os.path.exists(sys.argv[1]):
+    print('0 0')            # まだ箱が無い = 正しい 0
+    sys.exit(0)
 try:
     c = sqlite3.connect(sys.argv[1])
     p = c.execute(\"SELECT COUNT(*) FROM dreaming_batches WHERE status='partial'\").fetchone()[0]
     m = c.execute('SELECT COUNT(*) FROM memories').fetchone()[0]
     c.close(); print(f'{p} {m}')
 except Exception:
-    print('0 0')
-" "$DB" 2>/dev/null || echo "0 0"
+    print('-1 -1')          # 在るのに読めない = 止める
+" "$DB" 2>/dev/null || echo "-1 -1"
 }
 
 read -r P0 M0 <<< "$(counts)"
+
+# ★数えられなかった時は「0件」ではなく「読めない」として止める★
+if [ "${P0:--1}" -lt 0 ]; then
+  say "🔴 落ちた  未処理の箱を数えられません（$PY で sqlite が読めない）。走らせずに止めます"
+  exit 4
+fi
 
 # ── 未処理が無ければ 走らせない ──────────────────────────────
 # 走らせるだけで費用がかかる。仕事が無い時は log に 1 行 書いて終わる。

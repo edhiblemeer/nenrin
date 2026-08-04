@@ -303,6 +303,19 @@ const TOOL_SPECS: ToolSpec[] = [
       type: "object",
       properties: {
         batch_id: { type: "integer", minimum: 1 },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          default: 0,
+          description:
+            "★何件目から返すか。★event 数が多い batch は 1回で返しきれないので、返り値の next_offset を渡して続きを取る。",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          description:
+            "★何件 返すか（省略時は 予算に収まる数を自動で決める）。★普通は省略してよい。",
+        },
       },
       required: ["batch_id"],
     },
@@ -1793,7 +1806,7 @@ async function toolDreamPartialBatches(cwd: string): Promise<unknown> {
 
 async function toolDreamGetBatch(
   cwd: string,
-  args: { batch_id: number },
+  args: { batch_id: number; offset?: number; limit?: number },
 ): Promise<unknown> {
   const db = await openDB(cwd);
   try {
@@ -1901,6 +1914,20 @@ async function toolDreamGetBatch(
     //       content_truncated / content_full_chars を付けて
     //       ★nenrin.get_event_detail(event_id) で取り直せ★ と明示する。
     //   ⇒ 小さい日は挙動が変わりません。大きい日だけ「拒否」が「一覧」に変わります。
+    // ★2026-08-04 22:4x 追加（本番で初めて動かして分かった第2の壁）★
+    //
+    //   頭400字に切っても ★1 event あたり 656字の「枠」が付く★
+    //   （id / event_type / occurred_at / source_path / already_classified /
+    //     content_truncated / content_full_chars の JSON）
+    //   ⇒ 213 event の箱で 実測 ★payload 138,118字（うち content は 81,385字・枠が 56,733字）★
+    //   ⇒ ★中身を減らしても 件数を分けないと 越える。★
+    //   ⇒ 私は「中身」だけ数えて「枠」を数えていなかった。
+    //      （tasteck 2026-08-04「紙の大きさから 箱の大きさは見積もれない」と同型）
+    //
+    //   直し ── ★1回に返す件数を 予算で決める。続きは next_offset で取る。★
+    //   小さい箱は 1回で全部 返るので 今までと同じ。
+    const PAGE_BUDGET_CHARS = 40_000;
+    const PER_EVENT_OVERHEAD = 300; // 枠のおおよそ（id/種類/時刻/path/印）
     const TOTAL_BUDGET_CHARS = 60_000;
     const HEAD_CHARS = 400;
     const totalChars = events.reduce(
@@ -1908,7 +1935,24 @@ async function toolDreamGetBatch(
       0,
     );
     const truncating = totalChars > TOTAL_BUDGET_CHARS;
-    const eventsMarked = events.map((e) => {
+
+    const totalEvents = events.length;
+    const offset = Math.max(0, Math.min(args.offset ?? 0, totalEvents));
+    let take = 0;
+    let acc = 0;
+    for (let i = offset; i < totalEvents; i++) {
+      const raw = events[i].content == null ? "" : String(events[i].content);
+      const size = (truncating ? Math.min(raw.length, HEAD_CHARS) : raw.length) +
+        PER_EVENT_OVERHEAD;
+      if (take > 0 && acc + size > PAGE_BUDGET_CHARS) break;
+      acc += size;
+      take++;
+      if (args.limit && take >= args.limit) break;
+    }
+    const pageEvents = events.slice(offset, offset + take);
+    const nextOffset = offset + take < totalEvents ? offset + take : null;
+
+    const eventsMarked = pageEvents.map((e) => {
       const full = e.content == null ? "" : String(e.content);
       const marked: Record<string, unknown> = {
         ...e,
@@ -1952,6 +1996,19 @@ async function toolDreamGetBatch(
       total_content_chars: totalChars,
       content_truncated: truncating,
       truncated_notice,
+      // ★件数の分割（2026-08-04 追加）★
+      total_events: totalEvents,
+      offset,
+      returned: eventsMarked.length,
+      next_offset: nextOffset,
+      paging_notice: nextOffset !== null
+        ? `★この batch は event が ${totalEvents} 件あり、1回で返しきれません。` +
+          `いま ${offset} 件目から ${eventsMarked.length} 件 返しました。` +
+          `★続きは nenrin.dream_get_batch(batch_id, offset: ${nextOffset}) で取ってください。★` +
+          `★「これで全部」と読まないでください。残り ${totalEvents - (offset + eventsMarked.length)} 件あります。★`
+        : (offset > 0
+          ? `★これが最後の頁です（${totalEvents} 件中 ${offset + eventsMarked.length} 件目まで）。★`
+          : undefined),
       warning,
       guidance:
         "各 event の content から、fact/episode/decision/rule として抽出できる記憶を JSON 配列で作り nenrin.dream_commit(batch_id, memories) に渡してください。1 event から複数 memory も可。\n" +
@@ -2430,7 +2487,7 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
               : 0;
             break;
           case "nenrin.dream_get_batch":
-            payload = await toolDreamGetBatch(cwd, args as { batch_id: number });
+            payload = await toolDreamGetBatch(cwd, args as { batch_id: number; offset?: number; limit?: number });
             hits = Array.isArray((payload as { events?: unknown[] }).events)
               ? (payload as { events: unknown[] }).events.length
               : 0;

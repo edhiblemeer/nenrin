@@ -299,7 +299,7 @@ M3 の促しは **AI 宛て**です。受け取った AI が自分で判断し�
 
 ### (b) memory ファイル — 名前で引く判断基準
 
-場所: `C:\Users\yoshi\.claude\projects\<プロジェクト>\memory\`
+場所: `C:\Users\<あなた>\.claude\projects\<プロジェクト>\memory\`
 
 - **1 件 1 ファイル**。1 ファイルに複数の話を入れない
 - ファイル名は内容が分かる形 (`feedback_no_secretary_relay.md` など)

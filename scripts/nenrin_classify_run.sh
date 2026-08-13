@@ -95,6 +95,8 @@ if [ "$P0" -eq 0 ]; then
   exit 0
 fi
 
+say "開始  未処理 ${P0} 箱 / 記憶 ${M0} 本"
+
 PROMPT='あなたは nenrin の分類係です。この席に溜まっている「未処理の箱」を記憶にしてください。
 
 手順（この順でお願いします）
@@ -136,9 +138,9 @@ if [ "$RC" -ne 0 ]; then
   say "🔴 落ちた  $SUMMARY  :: ${OUT: -200}"
 elif [ "$P1" -ge "$P0" ]; then
   # 走ったのに 未処理が減っていない = 静かに何もしていない
-  say "⚠️ 減っていない  $SUMMARY  :: ${OUT: -160}"
+  say "⚠️ 減っていない  $SUMMARY  :: ${OUT:0:200}"
 else
-  say "実行  $SUMMARY  :: ${OUT: -120}"
+  say "実行  $SUMMARY  :: ${OUT:0:200}"
 fi
 
 exit "$RC"

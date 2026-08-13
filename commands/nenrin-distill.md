@@ -31,7 +31,7 @@ argument-hint: [畳む対象を絞る語（省略時は全部）] / --dry-run �
 
 ### 1. 対象を集める
 
-- memory ファイル: `C:\Users\yoshi\.claude\projects\<プロジェクト>\memory\` の一覧
+- memory ファイル: `C:\Users\<あなた>\.claude\projects\<プロジェクト>\memory\` の一覧
 - nenrin DB: `nenrin.recall_by_label(category='custom')` と `nenrin.recent(limit=50)`
 
 引数があれば、その語に関係するものだけに絞る。

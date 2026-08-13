@@ -120,8 +120,20 @@ paper_bytes() {
 # ── --tamattara: 紙が伸びていなければ 見送る ───────────────────
 PAPER_NOW="$(paper_bytes)"
 if [ "$MODE" = "--tamattara" ]; then
+  # ★日付が変わったら 基準は0（前日の紙と比べない）★
+  #   2026-08-05 06:0x 実測: 印は 95,660（8/4の最終）／今日の紙 18,053（8/5）
+  #   ⇒ GREW = -77,607 で 門を越えず ★紙が18,053字あるのに 見送り★になっていた。
+  #   ⇒ 印に ★日付★ を持たせ、日が変われば 0 から数え直す。
+  #   ⇒ 古い形式（数字だけ）の印は「別の日」と読む＝0 から。後方互換。
   PAPER_PREV=0
-  [ -f "$MARK" ] && PAPER_PREV="$(cat "$MARK" 2>/dev/null || echo 0)"
+  TODAY_YMD="$(date '+%Y-%m-%d')"
+  if [ -f "$MARK" ]; then
+    MARK_DAY="$(cut -d' ' -f1 "$MARK" 2>/dev/null)"
+    MARK_VAL="$(cut -d' ' -f2 "$MARK" 2>/dev/null)"
+    if [ "$MARK_DAY" = "$TODAY_YMD" ] && [ -n "$MARK_VAL" ]; then
+      PAPER_PREV="$MARK_VAL"
+    fi
+  fi
   GREW=$(( PAPER_NOW - PAPER_PREV ))
   if [ "$GREW" -lt "$GROW_THRESHOLD" ]; then
     say "見送り  紙 ${PAPER_NOW}B (前回 ${PAPER_PREV}B・伸び ${GREW}B < ${GROW_THRESHOLD}B)"
@@ -132,6 +144,8 @@ fi
 # ── 二 走る前の箱の数 ────────────────────────────────────────
 read -r B0 P0 E0 <<< "$(count_batches)"
 guard_counts "$B0"
+
+say "開始  箱 ${B0} (未処理 ${P0}) / 出来事 ${E0} / 紙 ${PAPER_NOW}B"
 
 # ── 三 落ちても 通知まで通す ──────────────────────────────────
 # ここで exit すると 通知が飛ぶ。rc を持って必ず最後まで行く。
@@ -152,7 +166,8 @@ else
 fi
 
 # 次回の比較のために 今の紙の大きさを覚える (走った時だけ更新)
-echo "$PAPER_NOW" > "$MARK" 2>/dev/null || true
+# ★日付つきで書く（読む側が「別の日」を見分けられるように）★
+echo "$(date '+%Y-%m-%d') $PAPER_NOW" > "$MARK" 2>/dev/null || true
 
 # ★未処理の箱が溜まっていたら log に出す★
 # 取り込みは飛ばないが 分類は飛ぶ。meer 側では 7 日間 12 箱が partial のまま残っていた。

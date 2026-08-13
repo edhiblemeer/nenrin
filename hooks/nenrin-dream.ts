@@ -27,7 +27,7 @@
  *     並列 INSERT を防いでいるので、追加 flock は Phase 5 (LLM 呼び出し時) に足す
  */
 
-import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, statSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { readHookInput } from "./lib/hookio.ts";
 import { inboxDir } from "./lib/paths.ts";
@@ -61,7 +61,18 @@ async function main() {
       const p = join(dir, f);
       try {
         const st = statSync(p);
-        files.push({ date: m[1]!, path: p, mtime: st.mtimeMs });
+        // 実体の道へ寄せてから記録する（2026-08-11 07:39 boss）。
+        //   重複の判定は source_path で見ている（下の DELETE / SELECT）。
+        //   .nenrin が近道（symlink）だと、同じ1本の紙が
+        //   D:\dev\_hub\.nenrin\... と D:\dev\est-fort-site\.nenrin\... の
+        //   2つの source_path で 別々に入る。
+        //   実測 2026-08-11 06:45 ── 箱86 の event 561 と 578 が
+        //   occurred_at も字数（5,411）も同一だった。
+        //   ⇒ 未分類の字数が その席の分だけ約2倍に見え、量を根拠に急ぐと実態より重く見積もる。
+        //   realpathSync が失敗する環境（権限・壊れた近道）では 元の道をそのまま使う。
+        let real = p;
+        try { real = realpathSync(p); } catch { /* 実体が引けなければ 元の道のまま */ }
+        files.push({ date: m[1]!, path: real, mtime: st.mtimeMs });
       } catch {
         continue;
       }

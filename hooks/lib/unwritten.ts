@@ -55,7 +55,14 @@ export type Unwritten = {
   notIngested: number;
   /** 段2: 取り込まれたが、まだ記憶になっていない節の byte 数 */
   notMemorized: number;
-  /** 段2 の未処理の箱の数 */
+  /**
+   * 段2 で未記憶の分が残っている ★日★ の数。
+   * ★箱の数ではない★ — 1 日に箱が複数ある形 ("2026-08-02#2") があるため。
+   * (2026-08-20 boss 実測: 「箱が N 個」と出していて、
+   *  dream_partial_batches の返り値と数が合わず 2 度 空振りさせた)
+   */
+  pendingDayCount: number;
+  /** 段2 の未処理の箱の ★実数★ (dream_partial_batches が返す数と同じ) */
   pendingBatches: number;
   /** いちばん多く残っている紙 (例 "2026-08-02.md") */
   worst: string | null;
@@ -96,6 +103,8 @@ export async function measureUnwritten(cwd: string): Promise<Unwritten | null> {
     const known = new Set<string>();
     // 段2: まだ記憶になっていない箱の日付 → その日から取り込んだ節の byte 数
     const pendingDays = new Map<string, number>();
+    // ★箱の実数★ — 日ではなく箱を数える。dream_partial_batches と揃える。
+    let partialBatchCount = 0;
 
     if (existsSync(dbPath(cwd))) {
       try {
@@ -112,6 +121,14 @@ export async function measureUnwritten(cwd: string): Promise<Unwritten | null> {
           // ★段2★ 未処理の箱 = 取り込みは済んだが、まだ記憶にしていない分。
           //   batch_date は "2026-08-02" / "2026-08-02#2" / "2026-08-02/manual-0948"
           //   の 3 通りがあるので、先頭 10 文字だけで日を見る (issue #9 と同じ形)。
+          partialBatchCount = (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS n FROM dreaming_batches WHERE status = 'partial'`,
+              )
+              .get() as { n: number }
+          ).n;
+
           for (const r of db
             .prepare(
               `SELECT DISTINCT substr(batch_date, 1, 10) AS d FROM dreaming_batches
@@ -182,7 +199,8 @@ export async function measureUnwritten(cwd: string): Promise<Unwritten | null> {
       total: notIngested + notMemorized,
       notIngested,
       notMemorized,
-      pendingBatches: seenDays.size,
+      pendingDayCount: seenDays.size,
+      pendingBatches: partialBatchCount,
       worst,
       sections,
     };
@@ -212,8 +230,9 @@ export function unwrittenNotice(u: Unwritten | null, thresholdBytes: number): st
 
   if (u.notMemorized > 0) {
     parts.push(
-      `   ★未処理の箱が ${u.pendingBatches} 個 (${(u.notMemorized / 1000).toFixed(1)}KB)。` +
-        "取り込みは済んでいて、分類だけが残っています。★\n" +
+      `   ★未処理の箱が ${u.pendingBatches} 個` +
+        (u.pendingDayCount > 0 ? ` (${u.pendingDayCount} 日分・${(u.notMemorized / 1000).toFixed(1)}KB)` : "") +
+        "。取り込みは済んでいて、分類だけが残っています。★\n" +
         "   1. nenrin.dream_partial_batches で箱の番号を見る\n" +
         "   2. nenrin.dream_get_batch({batch_id}) で中身を読む\n" +
         "   3. nenrin.dream_commit({batch_id, memories}) で記憶にする\n" +

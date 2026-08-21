@@ -66,6 +66,13 @@ export type Unwritten = {
   pendingBatches: number;
   /** いちばん多く残っている紙 (例 "2026-08-02.md") */
   worst: string | null;
+  /**
+   * ★DB を読めたか★。false なら notIngested は当てにならない
+   * (取り込み済みの指紋が引けないので、全部が未取り込みに見える)。
+   * 2026-08-21: これが無いために「1.6MB 溜まっている」という
+   * ★存在しない数★ を他席へ渡した。測れなかったことは測れなかったと言う。
+   */
+  dbReadable: boolean;
   /** まだ記憶になっていない節の総数 (段1 + 段2) */
   sections: number;
 };
@@ -105,6 +112,10 @@ export async function measureUnwritten(cwd: string): Promise<Unwritten | null> {
     const pendingDays = new Map<string, number>();
     // ★箱の実数★ — 日ではなく箱を数える。dream_partial_batches と揃える。
     let partialBatchCount = 0;
+    // ★DB が「無い」と「開けない」を分ける★
+    //   無い = まだ 1 度も取り込んでいない (全部が未取り込みで正しい)
+    //   開けない = 分からない (数を出してはいけない)
+    let dbReadable = !existsSync(dbPath(cwd));
 
     if (existsSync(dbPath(cwd))) {
       try {
@@ -144,6 +155,7 @@ export async function measureUnwritten(cwd: string): Promise<Unwritten | null> {
               .get(`%${r.d}.md`) as { n: number };
             pendingDays.set(r.d, row?.n ?? 0);
           }
+          dbReadable = true;
         } finally {
           db.close();
         }
@@ -199,6 +211,7 @@ export async function measureUnwritten(cwd: string): Promise<Unwritten | null> {
       total: notIngested + notMemorized,
       notIngested,
       notMemorized,
+      dbReadable,
       pendingDayCount: seenDays.size,
       pendingBatches: partialBatchCount,
       worst,
@@ -217,6 +230,22 @@ export async function measureUnwritten(cwd: string): Promise<Unwritten | null> {
  */
 export function unwrittenNotice(u: Unwritten | null, thresholdBytes: number): string | null {
   if (!u || u.total < thresholdBytes) return null;
+
+  // ★測れなかった時は、測れなかったと言う★ (2026-08-21)
+  //   DB が読めないと「取り込み済みの指紋」が引けず、
+  //   ★全ての節が未取り込みに見える★。その数をそのまま出すと、
+  //   受け取った側は「大量に溜まっている」と読む。区別が付かない。
+  //   実際に この形で 存在しない 1.6MB を他席へ渡した。
+  if (!u.dbReadable) {
+    return (
+      "🌳 [nenrin] ★未記入の量を測れませんでした（記憶の DB を開けません）。★\n" +
+      "   紙は " + (u.total / 1000).toFixed(1) + "KB ありますが、" +
+      "★このうち何が取り込み済みかは 分かっていません。★\n" +
+      "   ⇒ この数を「溜まっている量」として読まないでください。\n" +
+      "   ⇒ nenrin.stats を呼んで、数字が返るか先に確かめてください。\n"
+    );
+  }
+
   const kb = (u.total / 1000).toFixed(1);
 
   const head =

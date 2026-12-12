@@ -156,7 +156,25 @@ PROMPT='あなたは nenrin の索引係です。溜まった判断基準を見�
 終わったら、★作った原則の名前★ と ★それぞれ何本を畳んだか★ を 1 行で報告してください。
 何も畳まなかった場合は「畳めるものなし」とだけ報告してください。'
 
-OUT="$(cd "$CWD" && timeout 900 claude -p "$PROMPT" 2>&1)"
+# ★MCP は nenrin だけに絞る★ (2026-08-22・classify と同じ理由)
+#   絞らないと席と同じ MCP が全部 上がり、timeout で親が消えても残る。
+#   8/18〜8/21 の 4 日で 孤児 37 個・2,174MB が溜まった実測がある。
+# ★2026-12-12 直し★ NENRIN_DIR を決めずに使っていて、8/22 から 1 回も走っていなかった
+#   (set -u で「unbound variable」→ 開始の 1 行だけ残して落ちる)。
+#   設定は機械ごとの絶対パスを持たないよう、この場で作る。
+NENRIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MCP_TS="$NENRIN_DIR/mcp/nenrin-mcp.ts"
+command -v cygpath >/dev/null 2>&1 && MCP_TS="$(cygpath -m "$MCP_TS")"
+MCP_CONF="$(mktemp 2>/dev/null || echo "$STATE_DIR/.mcp-only.json")"
+CLAUDE_MCP_ARGS=()
+if [ -f "$NENRIN_DIR/mcp/nenrin-mcp.ts" ] && \
+   printf '{"mcpServers":{"nenrin":{"command":"bun","args":["%s"]}}}\n' "$MCP_TS" > "$MCP_CONF"; then
+  CLAUDE_MCP_ARGS=(--strict-mcp-config --mcp-config "$MCP_CONF")
+else
+  say "⚠️ nenrin の MCP 設定を作れない。MCP を絞らずに走ります (孤児が残る形)"
+fi
+
+OUT="$(cd "$CWD" && timeout 900 claude "${CLAUDE_MCP_ARGS[@]}" -p "$PROMPT" 2>&1)"
 RC=$?
 
 read -r M1 PR1 <<< "$(counts)"

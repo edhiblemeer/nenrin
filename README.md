@@ -75,15 +75,30 @@ v3 だけ「常時ロードしない」設計。事実は多いのでコンテ�
 
 ## Install
 
-Claude Code から、GitHub リポジトリをマーケットプレイスとして追加してインストール：
+手元に落として、そこをマーケットプレイスとして指す。
+
+```bash
+git clone https://gitlab.com/yoshi283job/nenrin.git
+```
+
+Claude Code から：
 
 ```
-/plugin marketplace add edhiblemeer/nenrin
+/plugin marketplace add ./nenrin
 /plugin install nenrin@nenrin
 ```
 
 インストール後、各プロジェクトで `/nenrin-init` を実行して PERSONA ANCHOR を設置する。
-（`<owner>/nenrin` の部分は実際の公開先に合わせて読み替え）
+
+MCP を使うので、プロジェクトの `.claude/settings.local.json` にこれが要る。
+
+```json
+{ "enabledMcpjsonServers": ["nenrin"] }
+```
+
+> **これが無いと MCP ツールが「権限が下りず」で全部 falls through する。**
+> しかも席は普通に喋り続けるので、**入っていないことに気づけない。**
+> 導入直後に `nenrin.stats` を 1 回 呼んで、数字が返ることを確かめる。
 
 ## Commands
 

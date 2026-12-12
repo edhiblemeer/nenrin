@@ -127,8 +127,49 @@ PROMPT='あなたは nenrin の分類係です。この席に溜まっている�
 （閉じられなかった箱があれば その番号と理由も）'
 
 # ── 落ちても log と終了コードは必ず残す ───────────────────────
-OUT="$(cd "$CWD" && timeout 900 claude -p "$PROMPT" 2>&1)"
+#
+# ★MCP は nenrin だけに絞る★ (2026-08-22)
+#   絞らないと、この claude が席と同じ MCP を全部 立ち上げる。
+#   分類に要るのは nenrin だけなのに、peer の server.ts なども上がる。
+#   そして ★timeout で親が消えても、MCP は残る★。
+#   実測: 8/18〜8/21 の 4 日で ★孤児が 37 個・2,174MB★ 溜まっていた。
+#   peer 一覧にも 42 席と出て、実際の 6 席が埋もれていた。
+#
+#   --strict-mcp-config … 指定した物「だけ」使う (他の設定を全部 無視)
+# ★2026-12-12 直し★ NENRIN_DIR を決めずに使っていて、8/22 から 1 回も走っていなかった
+#   (set -u で「unbound variable」→ 開始の 1 行だけ残して落ちる)。
+#   設定は機械ごとの絶対パスを持たないよう、この場で作る。
+NENRIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MCP_TS="$NENRIN_DIR/mcp/nenrin-mcp.ts"
+command -v cygpath >/dev/null 2>&1 && MCP_TS="$(cygpath -m "$MCP_TS")"
+MCP_CONF="$(mktemp 2>/dev/null || echo "$STATE_DIR/.mcp-only.json")"
+CLAUDE_MCP_ARGS=()
+if [ -f "$NENRIN_DIR/mcp/nenrin-mcp.ts" ] && \
+   printf '{"mcpServers":{"nenrin":{"command":"bun","args":["%s"]}}}\n' "$MCP_TS" > "$MCP_CONF"; then
+  CLAUDE_MCP_ARGS=(--strict-mcp-config --mcp-config "$MCP_CONF")
+else
+  say "⚠️ nenrin の MCP 設定を作れない。MCP を絞らずに走ります (孤児が残る形)"
+fi
+
+OUT="$(cd "$CWD" && timeout 900 claude "${CLAUDE_MCP_ARGS[@]}" -p "$PROMPT" 2>&1)"
 RC=$?
+
+# ── 走り終わった後の後片付け ──────────────────────────────────
+#   ★timeout で殺した時、MCP は道連れにならない★ ので自分で落とす。
+#   落とすのは ★親が既に居ない nenrin-mcp.ts の bun★ だけ。
+#   (2026-12-12 直し: 元は bun 全部が対象で、親の無い peers の broker も落とす形だった)
+#   実席の MCP は親 (席の claude) が生きているので触らない。
+if command -v powershell >/dev/null 2>&1; then
+  powershell -NoProfile -Command '
+    $n=0
+    Get-CimInstance Win32_Process -Filter "Name=''bun.exe''" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like ''*nenrin-mcp.ts*'' } | ForEach-Object {
+      $par = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.ParentProcessId)" -ErrorAction SilentlyContinue
+      if (-not $par) { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $n++ } catch {} }
+    }
+    Write-Output $n' 2>/dev/null | tr -d '' | while read -r n; do
+      [ -n "$n" ] && [ "$n" != "0" ] && say "後片付け  親を失った MCP を ${n} 個 落とした"
+    done
+fi
 
 read -r P1 M1 <<< "$(counts)"
 DELTA=$(( M1 - M0 ))

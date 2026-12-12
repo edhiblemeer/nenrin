@@ -90,7 +90,18 @@ Claude Code から：
 
 インストール後、各プロジェクトで `/nenrin-init` を実行して PERSONA ANCHOR を設置する。
 
-MCP を使うので、プロジェクトの `.claude/settings.local.json` にこれが要る。
+### MCP の登録
+
+記憶を引く道具 (`nenrin.search` など) は MCP で入る。plugin を入れただけでは入らないので、
+席ごとに 2 つ置く。
+
+プロジェクトの `.mcp.json`:
+
+```json
+{ "mcpServers": { "nenrin": { "command": "bun", "args": ["<nenrin を置いた場所>/mcp/nenrin-mcp.ts"] } } }
+```
+
+プロジェクトの `.claude/settings.local.json`:
 
 ```json
 { "enabledMcpjsonServers": ["nenrin"] }
@@ -99,6 +110,29 @@ MCP を使うので、プロジェクトの `.claude/settings.local.json` にこ
 > **これが無いと MCP ツールが「権限が下りず」で全部 falls through する。**
 > しかも席は普通に喋り続けるので、**入っていないことに気づけない。**
 > 導入直後に `nenrin.stats` を 1 回 呼んで、数字が返ることを確かめる。
+
+## 記憶を直す・自動で引く・止まったら知らせる (2026-12-13)
+
+4 か月半、十数席で回して出た穴への手当て。
+
+- **`nenrin.correct`** — 「逆だった」と分かったら、古い記憶の `memory_uuid` と正しい中身を渡す。
+  古い方は消さずに退け (`is_superseded=1`)、新しい記憶に置き換える。
+  新しい記憶を足すだけでは、古い方が重要度の高いまま立ち上げの度に出続ける。
+- **名前・見出しで引く hook** (`hooks/nenrin-recall.ts`) — 会話に人・相手先の名前や、
+  記憶の見出し (topic・3 文字以上) が出たら、その記憶を 3 件まで差し込む。
+  毎回出る語 (自分の名前など) は `.nenrin/recall_stop.txt` に 1 行 1 語で書くと引かない。
+- **節目の点検** (`hooks/lib/health.ts`) — 立ち上げと圧縮の直後に、
+  夜の整理 (distill) が 2 晩走っていない・MCP の道具が登録されていない、を見て知らせる。
+  動いていれば何も出さない。
+  8/22〜12/11 の間、distill が毎晩「開始」だけ書いて黙って止まっていたのが起点。
+  その間に入れた人は `git pull` で直る。
+
+### 長く開いたまま使う時のコツ
+
+1. 圧縮の前に、inbox の「現在地」へ「誰に・何を・いくらで・次の一手」を固有名詞で書く。
+2. 記憶は 1 本に 1 つの決め。「いつ・誰の言葉か」と「なぜ」を入れる。
+3. 外へ出す前に 1 語で引く。2 語にすると 0 件になりやすい。
+4. 訂正したら `nenrin.correct` で古い方を退ける。
 
 ## Commands
 

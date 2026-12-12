@@ -49,7 +49,7 @@ export function checkDistill(cwd: string, now = Date.now()): string | null {
   if (!existsSync(log)) {
     return (
       `⚠️ 夜の整理 (distill) の記録がありません。定時に入っていない可能性があります。` +
-      ` scripts/nenrin_distill_run.sh を毎晩走らせる設定を確かめてください (README「夜の整理」)。`
+      ` scripts/nenrin_distill_run.sh を毎晩走らせる設定を確かめてください (README「定期実行」)。`
     );
   }
   const lines = readFileSync(log, "utf-8").split(/\r?\n/).filter((l) => l.trim());

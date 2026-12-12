@@ -22,6 +22,7 @@ import { readHookInput, recordGiveUp } from "./lib/hookio.ts";
 import { readLatestLocation, readLatestLocationAnyDay } from "./lib/inbox.ts";
 import { inboxPath, today } from "./lib/paths.ts";
 import { openDB, dbPath } from "./lib/db.ts";
+import { healthReport } from "./lib/health.ts";
 
 /**
  * v3: nenrin DB から critical/high の memory 上位 N 件を pull して stdout に注入する。
@@ -139,6 +140,13 @@ async function main() {
     // モデルの search 呼び忘れで記憶が形骸化するのを節目で防ぐ (代表 review 起源)。
     const mem = await pullCriticalMemories(cwd);
     if (mem) parts.push(mem);
+
+    // 2026-12-13: 夜の整理が止まっている・MCP が入っていない、を起動時に 1 回だけ知らせる。
+    // 動いていれば何も出さない。
+    if (mode === "start") {
+      const health = healthReport(cwd);
+      if (health) parts.push(health);
+    }
 
     if (parts.length) process.stdout.write(parts.join("\n---\n"));
   } catch {

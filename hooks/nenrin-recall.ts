@@ -128,19 +128,57 @@ export async function recall(cwd: string, prompt: string, seen: Set<string>) {
         }
       }
     }
-    if (hit.size === 0) return null;
+    // 2026-12-13: 見出し (topic) でも引く。
+    // 名前だけだと「Playwright を使え」のような道具・手順の決めに当たらず、
+    // 記録があるのに代表に 2 回言わせた (12/10 統括の席)。見出しの語が文に出たら引く。
+    // 2 文字の見出し (「広告」等) は毎回当たって雑音になるので、3 文字以上だけ。
+    const topicHit = new Set<string>();
+    try {
+      const topics = db.query("SELECT DISTINCT topic FROM topics WHERE topic IS NOT NULL AND topic <> ''")
+        .all() as { topic: string }[];
+      for (const { topic } of topics) {
+        const t = topic.trim();
+        if (t.length < 3 || STOP.has(t)) continue;
+        const found = isCJK(t) ? body.includes(t) : bodyLower.includes(t.toLowerCase());
+        if (found) topicHit.add(t);
+      }
+    } catch {
+      /* topics 表の無い古い DB では名前だけで引く */
+    }
+    if (hit.size === 0 && topicHit.size === 0) return null;
 
+    const now = Date.now();
     const names = [...hit.keys()];
-    const ph = names.map(() => "?").join(",");
-    const rows = db
-      .query(
-        `SELECT DISTINCT m.memory_uuid, m.content, m.memory_type, m.importance_level, m.occurred_at
-           FROM memories m JOIN entities e ON e.memory_uuid = m.memory_uuid
-          WHERE e.canonical_name IN (${ph})
-            AND m.is_superseded = 0
-            AND (m.valid_to IS NULL OR m.valid_to > ?)`,
-      )
-      .all(...names, Date.now()) as Row[];
+    const rows: Row[] = [];
+    if (names.length) {
+      const ph = names.map(() => "?").join(",");
+      rows.push(...(db
+        .query(
+          `SELECT DISTINCT m.memory_uuid, m.content, m.memory_type, m.importance_level, m.occurred_at
+             FROM memories m JOIN entities e ON e.memory_uuid = m.memory_uuid
+            WHERE e.canonical_name IN (${ph})
+              AND m.is_superseded = 0
+              AND (m.valid_to IS NULL OR m.valid_to > ?)`,
+        )
+        .all(...names, now) as Row[]));
+    }
+    if (topicHit.size) {
+      const ts = [...topicHit];
+      const ph = ts.map(() => "?").join(",");
+      const have = new Set(rows.map((r) => r.memory_uuid));
+      for (const r of db
+        .query(
+          `SELECT DISTINCT m.memory_uuid, m.content, m.memory_type, m.importance_level, m.occurred_at
+             FROM memories m JOIN topics t ON t.memory_uuid = m.memory_uuid
+            WHERE t.topic IN (${ph})
+              AND m.is_superseded = 0
+              AND (m.valid_to IS NULL OR m.valid_to > ?)`,
+        )
+        .all(...ts, now) as Row[]) {
+        if (!have.has(r.memory_uuid)) rows.push(r);
+      }
+      for (const t of ts) if (![...hit.values()].includes(t)) hit.set(`topic:${t}`, t);
+    }
 
     const picked = rows
       .filter((r) => !seen.has(r.memory_uuid))
@@ -161,7 +199,7 @@ export async function recall(cwd: string, prompt: string, seen: Set<string>) {
     });
     return {
       text:
-        `🌳 [年輪 / 名前で引いた分] ${keys} に当たった記憶です（古い可能性あり・今の事実と食い違えば今を優先）:\n` +
+        `🌳 [年輪 / 名前・見出しで引いた分] ${keys} に当たった記憶です（古い可能性あり・今の事実と食い違えば今を優先）:\n` +
         lines.join("\n") +
         "\n",
       uuids: picked.map((r) => r.memory_uuid),

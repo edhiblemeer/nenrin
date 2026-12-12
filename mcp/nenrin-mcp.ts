@@ -270,6 +270,20 @@ const TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: "nenrin.correct",
+    description:
+      "★訂正した記憶の古い方を退ける。★ 「逆だった」「もう違う」と分かった時に使う。新しい記憶を足すだけでは古い方が重要度の高いまま立ち上げの度に出続ける (2026-12-12 パチスロの席で実測)。memory_uuid に古い記憶の id (search などの結果の memory_uuid を省略せずに) を渡す。new_content を渡すと、古い記憶の種類・重要度・見出し・名前を引き継いだ新しい記憶を作り、古い方を置き換え済みにする。new_content を省くと古い方を退けるだけ。退けた記憶は消えず、search の intent=history / why_changed で辿れる。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        memory_uuid: { type: "string", description: "退ける古い記憶の memory_uuid (完全な形)" },
+        new_content: { type: "string", description: "正しい中身 (1 本に 1 つの決め・いつ誰の言葉かと理由を入れる)。省くと退けるだけ" },
+        reason: { type: "string", description: "なぜ訂正するか (1 行)" },
+      },
+      required: ["memory_uuid", "reason"],
+    },
+  },
+  {
     name: "nenrin.dream_open_batch",
     description:
       "今日の日付で、書き込み用の batch を1つ 開ける (status='partial')。" +
@@ -1626,6 +1640,87 @@ async function toolListMissingTopic(
  * 後から入れるのは「空を埋める」操作であって「決め直す」操作ではないため。
  * (決め直したいなら dreaming で作り直す方が、経緯が残って正しい)
  */
+/**
+ * nenrin.correct (2026-12-13): 訂正した記憶の古い方を退ける。
+ * 足すだけでは古い記憶が is_superseded=0 のまま残り、立ち上げ・名前引きの度に出続けた。
+ * 消さずに is_superseded=1 / valid_to=now にする (履歴は search の history で辿れる)。
+ */
+async function toolCorrect(
+  cwd: string,
+  args: { memory_uuid: string; new_content?: string; reason: string },
+): Promise<unknown> {
+  const uuid = String(args?.memory_uuid ?? "").trim();
+  const reason = String(args?.reason ?? "").trim();
+  const next = String(args?.new_content ?? "").trim();
+  if (!uuid) return { error: "memory_uuid が空です" };
+  if (!reason) return { error: "reason が空です (なぜ訂正するかを 1 行)" };
+  const db = await openDB(cwd);
+  try {
+    const old = db
+      .prepare(`SELECT * FROM memories WHERE memory_uuid = ?`)
+      .get(uuid) as Record<string, any> | undefined;
+    if (!old) {
+      return { error: `memory_uuid ${uuid} が見つかりません。一覧で短く切った id を渡していないか確かめてください。` };
+    }
+    if (old.is_superseded) {
+      return { error: "この記憶は既に置き換え済みです", memory_uuid: uuid };
+    }
+    const now = Date.now();
+    let newUuid: string | null = null;
+    db.exec("BEGIN");
+    try {
+      if (next) {
+        newUuid = crypto.randomUUID();
+        const seq = (db
+          .prepare(`SELECT COALESCE(MAX(within_batch_seq), 0) + 1 AS n FROM memories WHERE batch_id = ?`)
+          .get(old.batch_id) as { n: number }).n;
+        db.prepare(
+          `INSERT INTO memories (
+             memory_uuid, batch_id, within_batch_seq, classifier_version, projection_version,
+             memory_type, content, summary, detail, topic, frequency_count,
+             importance_level, confidence, assigned_by, locked,
+             occurred_at, valid_from, valid_to, is_superseded, supersedes,
+             reasoning_trace, source_event_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, 1.0, 'user_explicit', 0, ?, ?, NULL, 0, ?, ?, NULL, ?, ?)`,
+        ).run(
+          newUuid, old.batch_id, seq, old.classifier_version, old.projection_version,
+          old.memory_type, next, next, old.topic ?? null,
+          old.importance_level, now, now, uuid, `訂正: ${reason}`, now, now,
+        );
+        db.prepare(
+          `INSERT OR IGNORE INTO entities (memory_uuid, entity_type, raw_name, canonical_name, assigned_by, created_at)
+           SELECT ?, entity_type, raw_name, canonical_name, 'user_explicit', ? FROM entities WHERE memory_uuid = ?`,
+        ).run(newUuid, now, uuid);
+        db.prepare(
+          `INSERT OR IGNORE INTO topics (memory_uuid, topic, assigned_by, created_at)
+           SELECT ?, topic, 'user_explicit', ? FROM topics WHERE memory_uuid = ?`,
+        ).run(newUuid, now, uuid);
+        db.prepare(
+          `INSERT OR IGNORE INTO memory_labels (memory_uuid, label_id, weight, assigned_by, reason, created_at)
+           SELECT ?, label_id, weight, 'user_explicit', NULL, ? FROM memory_labels WHERE memory_uuid = ?`,
+        ).run(newUuid, now, uuid);
+      }
+      db.prepare(
+        `UPDATE memories SET is_superseded = 1, valid_to = ?, updated_at = ? WHERE memory_uuid = ?`,
+      ).run(now, now, uuid);
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+    return {
+      retired: uuid,
+      retired_content: old.content,
+      new_memory_uuid: newUuid,
+      note: newUuid
+        ? "古い記憶を退け、新しい記憶に置き換えました。立ち上げ・名前引きには新しい方だけが出ます。"
+        : "古い記憶を退けました。立ち上げ・名前引きには出なくなります。",
+    };
+  } finally {
+    db.close();
+  }
+}
+
 async function toolBackfillTopic(
   cwd: string,
   args: { assignments: Array<{ memory_uuid: string; topic: string }> },
@@ -2475,6 +2570,13 @@ async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | nul
             hits = typeof (payload as { updated?: number }).updated === "number"
               ? (payload as { updated: number }).updated
               : 0;
+            break;
+          case "nenrin.correct":
+            payload = await toolCorrect(
+              cwd,
+              args as { memory_uuid: string; new_content?: string; reason: string },
+            );
+            hits = (payload as { retired?: string }).retired ? 1 : 0;
             break;
           case "nenrin.dream_open_batch":
             payload = await toolDreamOpenBatch(cwd, args as { note: string });

@@ -141,12 +141,10 @@ async function main() {
     const mem = await pullCriticalMemories(cwd);
     if (mem) parts.push(mem);
 
-    // 2026-12-13: 夜の整理が止まっている・MCP が入っていない、を起動時に 1 回だけ知らせる。
-    // 動いていれば何も出さない。
-    if (mode === "start") {
-      const health = healthReport(cwd);
-      if (health) parts.push(health);
-    }
+    // 2026-12-13: 夜の整理が止まっている・MCP が入っていない、を起動時と圧縮の直後に知らせる。
+    // 閉じずに回す席は立ち上げが滅多に無いので、圧縮の節目でも見る。動いていれば何も出さない。
+    const health = healthReport(cwd);
+    if (health) parts.push(health);
 
     if (parts.length) process.stdout.write(parts.join("\n---\n"));
   } catch {
